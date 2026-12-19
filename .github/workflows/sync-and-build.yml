@@ -1,6 +1,6 @@
 name: Sync Upstream && Build OpenUU Image
 on:
-  workflow_dispatch:  # 手动运行（推荐调试用）
+  workflow_dispatch:  # 手动运行
   schedule:
     - cron: '0 2 * * *' # 每日凌晨2点自动同步构建
   push:
@@ -17,6 +17,10 @@ jobs:
     outputs:
       has-changes: ${{ steps.sync.outputs.has-changes }}
     steps:
+      # 【关键修复】先检出仓库代码，不然没有.git目录
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
       - name: Sync from upstream
         id: sync
         uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
@@ -25,7 +29,7 @@ jobs:
           upstream_sync_branch: main
           target_sync_branch: main
           target_repo_token: ${{ secrets.GITHUB_TOKEN }}
-          # test_mode: true # 首次调试打开，只预览不推送，调试完注释掉
+          # test_mode: true # 调试时打开，只预览不推送
 
   build:
     name: Build & Push GHCR Image
