@@ -1,0 +1,54 @@
+name: Sync Upstream && Build OpenUU Image
+on:
+  workflow_dispatch:  # 手动运行（推荐调试用）
+  schedule:
+    - cron: '0 2 * * *' # 每日凌晨2点自动同步构建
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  sync:
+    name: Sync upstream onekb/OpenUU
+    runs-on: ubuntu-latest
+    outputs:
+      has-changes: ${{ steps.sync.outputs.has-changes }}
+    steps:
+      - name: Sync from upstream
+        id: sync
+        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
+        with:
+          upstream_sync_repo: onekb/OpenUU
+          upstream_sync_branch: main
+          target_sync_branch: main
+          target_repo_token: ${{ secrets.GITHUB_TOKEN }}
+          # test_mode: true # 首次调试打开，只预览不推送，调试完注释掉
+
+  build:
+    name: Build & Push GHCR Image
+    needs: sync
+    if: ${{ needs.sync.outputs.has-changes == 'true' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout latest code
+        uses: actions/checkout@v4
+
+      - name: Login GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push OpenUU relay
+        uses: docker/build-push-action@v6
+        with:
+          context: ./deploy
+          file: ./deploy/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/openuu:latest
+            ghcr.io/${{ github.repository_owner }}/openuu:${{ github.sha }}
