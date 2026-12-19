@@ -1,19 +1,22 @@
 name: Sync Upstream OpenUU
+permissions:
+  contents: write
 on:
+  workflow_dispatch: # 支持手动点运行
   schedule:
-    - cron: '0 */6 * * *'
-  workflow_dispatch:
+    - cron: '0 1 * * *' # 每天凌晨1点自动同步
 
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Sync upstream onekb/OpenUU
+      - name: Sync from upstream onekb/OpenUU
+        id: sync
         uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
         with:
-          upstream_repository: onekb/OpenUU
-          target_repository: ${{ github.repository }}
-          upstream_branch: main
-          target_branch: main
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          sync_tags: false
+          upstream_sync_repo: onekb/OpenUU
+          upstream_sync_branch: main
+          target_sync_branch: main
+          target_repo_token: ${{ secrets.GITHUB_TOKEN }}
+          # test_mode: true # 第一次调试先打开test_mode，只预览不推送
+
