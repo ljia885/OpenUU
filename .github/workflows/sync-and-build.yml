@@ -28,7 +28,7 @@ jobs:
           upstream_sync_branch: main
           target_sync_branch: main
           target_repo_token: ${{ secrets.GITHUB_TOKEN }}
-          test_mode: true # 首次调试打开，只预览、不push；跑通后注释
+          test_mode: true # 调试打开，跑通后注释
 
   build:
     name: Build & Push GHCR Coord Relay
@@ -46,11 +46,11 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build OpenUU coord relay
+      - name: Build OpenUU coord relay 【修复点】
         uses: docker/build-push-action@v6
         with:
-          context: ./deploy
-          file: ./deploy/Dockerfile.coord
+          context: .                     # ✅ 上下文：仓库根目录（重点修复！）
+          file: ./deploy/Dockerfile.coord # ✅ Dockerfile在deploy下
           push: true
           platforms: linux/amd64
           tags: |
