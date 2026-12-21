@@ -1054,14 +1054,15 @@ impl SessionWindowController {
                 let (wx, wy) = pxy.get();
                 let (wid, rx, ry) = mp(wx, wy);
                 let mods = gdk_mods_to_wire(ctrl.current_event_state(), false);
-                // Invert GDK scroll delta signs to match OpenUU wire convention (-dy*36 pixels per wheel step)
+                // Invert GDK scroll delta signs to match OpenUU wire convention (-dy*36 pixels per wheel step).
+                // Mark as continuous (pixel) scrolling so Windows/macOS hosts do not multiply by line/notch units (#70).
                 let _ = br.send_scroll_event(
                     wid,
                     rx,
                     ry,
                     (-dx * 36.0) as f32,
                     (-dy * 36.0) as f32,
-                    false,
+                    true,
                     mods,
                 );
                 glib::Propagation::Stop

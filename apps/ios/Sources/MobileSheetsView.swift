@@ -209,6 +209,7 @@ struct SettingsLogsSheet: View {
     @State private var enablePublicFallback = true
     @State private var allowInsecureTLS = false
     @State private var allowCrossSubnetLan = false
+    @State private var lanOnly = false
     @State private var wanSaveMessage: String?
     @State private var copiedDeployPrompt = false
 
@@ -312,6 +313,8 @@ struct SettingsLogsSheet: View {
                         .autocorrectionDisabled()
                     Toggle(L10n.t("settings.public_fallback"), isOn: $enablePublicFallback)
                         .tint(OpenUUTheme.liveDot)
+                    Toggle(L10n.t("settings.lan_only"), isOn: $lanOnly)
+                        .tint(OpenUUTheme.liveDot)
                     Toggle(L10n.t("settings.cross_subnet_lan"), isOn: $allowCrossSubnetLan)
                         .tint(OpenUUTheme.liveDot)
                     Toggle(L10n.t("settings.insecure_tls"), isOn: $allowInsecureTLS)
@@ -325,7 +328,8 @@ struct SettingsLogsSheet: View {
                                 relay_auth_token: relayToken.trimmingCharacters(in: .whitespacesAndNewlines),
                                 enable_public_fallback: enablePublicFallback,
                                 allow_insecure_tls: allowInsecureTLS,
-                                allow_cross_subnet_lan: allowCrossSubnetLan
+                                allow_cross_subnet_lan: allowCrossSubnetLan,
+                                lan_only: lanOnly
                             )
                             viewModel.saveWanConfig(cfg)
                             wanSaveMessage = L10n.t("settings.saved")
@@ -587,6 +591,7 @@ struct SettingsLogsSheet: View {
                 enablePublicFallback = cfg.enable_public_fallback
                 allowInsecureTLS = cfg.allow_insecure_tls
                 allowCrossSubnetLan = cfg.allow_cross_subnet_lan ?? false
+                lanOnly = cfg.lan_only ?? false
             }
         }
     }

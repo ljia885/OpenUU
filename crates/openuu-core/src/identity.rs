@@ -69,6 +69,10 @@ pub struct WanConfig {
     /// (enterprise multi-VLAN, `/16`–`/22` subnets, or router Site-to-Site VPN).
     #[serde(default)]
     pub allow_cross_subnet_lan: bool,
+    /// Strict LAN / intranet-only mode: disables all outbound WAN coordination, relay, STUN,
+    /// UPnP, and update requests, and restricts direct QUIC connections to LAN / private / mesh-VPN IPs.
+    #[serde(default)]
+    pub lan_only: bool,
 }
 
 impl Default for WanConfig {
@@ -81,6 +85,7 @@ impl Default for WanConfig {
             allow_insecure_tls: false,
             allow_direct_interface: false,
             allow_cross_subnet_lan: false,
+            lan_only: false,
         }
     }
 }
@@ -690,10 +695,13 @@ mod tests {
         let mut cfg: WanConfig = serde_json::from_str("{}").unwrap();
         assert!(!cfg.allow_direct_interface);
         assert!(!cfg.allow_cross_subnet_lan);
+        assert!(!cfg.lan_only);
         assert!(!WanConfig::default().allow_direct_interface);
         assert!(!WanConfig::default().allow_cross_subnet_lan);
+        assert!(!WanConfig::default().lan_only);
         cfg.allow_direct_interface = true;
         cfg.allow_cross_subnet_lan = true;
+        cfg.lan_only = true;
         let dir = std::env::temp_dir().join(format!("openuu-route-{}", Uuid::new_v4()));
         let mut id = DeviceIdentity::load_or_create(Some(&dir), None).unwrap();
         id.set_wan_config(cfg.clone()).unwrap();
@@ -704,6 +712,7 @@ mod tests {
         assert!(loaded.set_wan_config(cfg).is_err());
         assert!(!loaded.wan_config.allow_direct_interface);
         assert!(!loaded.wan_config.allow_cross_subnet_lan);
+        assert!(!loaded.wan_config.lan_only);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1412,10 +1412,6 @@ final class InputInjector: @unchecked Sendable {
         return "arrow"
     }
 
-    private static let standardModifierMask: CGEventFlags = [
-        .maskShift, .maskControl, .maskAlternate, .maskCommand, .maskAlphaShift
-    ]
-
     private static let modifierKeySequence: [(flag: CGEventFlags, keyCode: CGKeyCode)] = [
         (.maskCommand, 55),
         (.maskControl, 59),
@@ -1423,11 +1419,10 @@ final class InputInjector: @unchecked Sendable {
         (.maskShift, 56)
     ]
 
-    /// Strips any inherited modifier bits while preserving CoreGraphics's intrinsic key flags
-    /// (such as `.maskNumericPad` and `.maskSecondaryFn` for arrow / navigation / function keys).
-    private static func applyModifierFlags(_ modifiers: CGEventFlags, to event: CGEvent) {
-        let cleanMods = modifiers.intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand])
-        event.flags = event.flags.subtracting(standardModifierMask).union(cleanMods)
+    /// Replaces any flags inherited from `privateEventSource`. Pass `keyCode` only for real key presses, so that
+    /// arrow / navigation / function keys keep their intrinsic flags (see `InjectedKeyFlags`).
+    private static func applyModifierFlags(_ modifiers: CGEventFlags, to event: CGEvent, keyCode: CGKeyCode? = nil) {
+        event.flags = InjectedKeyFlags.resolve(current: event.flags, modifiers: modifiers, keyCode: keyCode)
     }
 
     private static func modifierFlag(for keyCode: CGKeyCode) -> CGEventFlags {
@@ -1534,7 +1529,7 @@ final class InputInjector: @unchecked Sendable {
         }
 
         if let ev = CGEvent(keyboardEventSource: privateEventSource, virtualKey: keyCode, keyDown: isDown) {
-            Self.applyModifierFlags(cleanFlags, to: ev)
+            Self.applyModifierFlags(cleanFlags, to: ev, keyCode: keyCode)
             if isRepeat {
                 ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
             }

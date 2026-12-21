@@ -88,7 +88,17 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
     private var currentRemoteHostOS: String = ""
     private var currentHostScreenPower = HostScreenPowerSnapshot()
     private var isClosingProgrammatically = false
+    private enum ProportionalResizeDragAxis {
+        case unknown
+        case horizontalEdge
+        case verticalEdge
+        case corner
+    }
+
     private var isLiveResizing = false
+    private var isProportionalScaleLiveResize = false
+    private var proportionalResizeAxis: ProportionalResizeDragAxis = .unknown
+    private var proportionalScaleFactor: CGFloat?
     private var isApplyingProgrammaticFrame = false
     private var lastRemoteResizeSentAt: CFAbsoluteTime = 0
     private var lastUserResizeEndedAt: CFAbsoluteTime = 0
@@ -449,11 +459,97 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    private static func isProportionalScaleModifierPressed() -> Bool {
+        let flags = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        return flags.contains(.command) || flags.contains(.control)
+    }
+
     func windowWillStartLiveResize(_ notification: Notification) {
         guard !isFloatingPopover else { return }
         isLiveResizing = true
+        proportionalResizeAxis = .unknown
         settleAspectTask?.cancel()
         settleAspectTask = nil
+        if Self.isProportionalScaleModifierPressed() {
+            isProportionalScaleLiveResize = true
+        } else {
+            isProportionalScaleLiveResize = false
+            proportionalScaleFactor = nil
+            interactiveView.hideScaleBadgeImmediately()
+        }
+    }
+
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        guard !isFloatingPopover, isLiveResizing, !isApplyingProgrammaticFrame else {
+            return frameSize
+        }
+        if !isProportionalScaleLiveResize && Self.isProportionalScaleModifierPressed() {
+            isProportionalScaleLiveResize = true
+            proportionalResizeAxis = .unknown
+        }
+        guard isProportionalScaleLiveResize else {
+            return frameSize
+        }
+        let remote = interactiveView.remoteLogicalSize
+        guard remote.width > 10, remote.height > 10 else {
+            return frameSize
+        }
+        let aspect = remote.width / remote.height
+        let current = sender.frame.size
+        let deltaW = abs(frameSize.width - current.width)
+        let deltaH = abs(frameSize.height - current.height)
+        let minW = max(sender.minSize.width, 160)
+        let minH = max(sender.minSize.height, 100)
+
+        // Latch drag axis so corner drags never oscillate between width-driven and height-driven.
+        switch proportionalResizeAxis {
+        case .unknown:
+            if deltaW >= 1 && deltaH >= 1 {
+                proportionalResizeAxis = .corner
+            } else if deltaW >= 1 {
+                proportionalResizeAxis = .horizontalEdge
+            } else if deltaH >= 1 {
+                proportionalResizeAxis = .verticalEdge
+            }
+        case .horizontalEdge:
+            if deltaH >= 4 {
+                proportionalResizeAxis = .corner
+            }
+        case .verticalEdge:
+            if deltaW >= 4 {
+                proportionalResizeAxis = .corner
+            }
+        case .corner:
+            break
+        }
+
+        var targetW: CGFloat
+        var targetH: CGFloat
+        switch proportionalResizeAxis {
+        case .horizontalEdge:
+            targetW = max(minW, frameSize.width)
+            targetH = round(targetW / aspect)
+        case .verticalEdge:
+            targetH = max(minH, frameSize.height)
+            targetW = round(targetH * aspect)
+        case .corner, .unknown:
+            // Pure orthogonal projection onto the aspect ray (remote.width, remote.height):
+            // strictly monotonic in both mouse X and Y with zero frame-to-frame oscillation.
+            let denom = remote.width * remote.width + remote.height * remote.height
+            let scale = (frameSize.width * remote.width + frameSize.height * remote.height) / denom
+            targetW = round(remote.width * scale)
+            targetH = round(remote.height * scale)
+        }
+
+        if targetW < minW {
+            targetW = minW
+            targetH = round(targetW / aspect)
+        }
+        if targetH < minH {
+            targetH = minH
+            targetW = round(targetH * aspect)
+        }
+        return NSSize(width: targetW, height: targetH)
     }
 
     func windowDidResize(_ notification: Notification) {
@@ -461,8 +557,20 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
             repositionDetachedBar()
         }
         guard !isFloatingPopover, isLiveResizing, !isApplyingProgrammaticFrame,
-              let win = window, currentWindowID != 0,
-              currentWindowID != MultiWindowCaptureManager.fullDesktopWindowID else {
+              let win = window, currentWindowID != 0 else {
+            return
+        }
+        if isProportionalScaleLiveResize {
+            let remoteW = interactiveView.remoteLogicalSize.width
+            if remoteW > 10 {
+                let scale = win.contentLayoutRect.size.width / remoteW
+                proportionalScaleFactor = scale
+                interactiveView.showScaleBadge(scale: scale)
+            }
+            onWindowMovedByUser?()
+            return
+        }
+        guard currentWindowID != MultiWindowCaptureManager.fullDesktopWindowID else {
             return
         }
         let now = CFAbsoluteTimeGetCurrent()
@@ -476,8 +584,25 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
 
     func windowDidEndLiveResize(_ notification: Notification) {
         guard !isFloatingPopover, let win = window, currentWindowID != 0 else { return }
+        let wasProportionalScale = isProportionalScaleLiveResize
         isLiveResizing = false
+        isProportionalScaleLiveResize = false
+        proportionalResizeAxis = .unknown
         lastUserResizeEndedAt = CFAbsoluteTimeGetCurrent()
+
+        if wasProportionalScale {
+            let remoteW = interactiveView.remoteLogicalSize.width
+            if remoteW > 10 {
+                let scale = win.contentLayoutRect.size.width / remoteW
+                proportionalScaleFactor = abs(scale - 1.0) <= 0.015 ? nil : scale
+                interactiveView.showScaleBadge(scale: scale, autoHideAfter: 0.75)
+            }
+            onWindowMovedByUser?()
+            return
+        }
+
+        proportionalScaleFactor = nil
+        interactiveView.hideScaleBadgeImmediately()
         if currentWindowID != MultiWindowCaptureManager.fullDesktopWindowID {
             let finalSize = win.contentLayoutRect.size
             bridge.sendResizeWindow(windowID: currentWindowID, width: Float(finalSize.width), height: Float(finalSize.height))
@@ -610,6 +735,8 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         interactiveView.remoteWindowID = windowID
         detachedBarView?.setFullDesktopMode(windowID == MultiWindowCaptureManager.fullDesktopWindowID)
         if windowIDChanged {
+            proportionalScaleFactor = nil
+            interactiveView.hideScaleBadgeImmediately()
             syncSystemShortcutTapState()
         }
         lastReceivedPixelSize = (width, height)
@@ -624,8 +751,9 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         if (!hasAutoSized || (sizeChanged && !recentlyResizedByUser)), let win = window {
             let wasFirstAutoSize = !hasAutoSized
             hasAutoSized = true
-            var targetW = logicalW
-            var targetH = logicalH
+            let activeScale = (!isFloatingPopover && !wasFirstAutoSize) ? (proportionalScaleFactor ?? 1.0) : 1.0
+            var targetW = round(logicalW * activeScale)
+            var targetH = round(logicalH * activeScale)
             isApplyingProgrammaticFrame = true
             if isFloatingPopover, let placement = popoverPlacement {
                 let x = placement.parentFrame.minX + placement.relX
@@ -858,7 +986,9 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     private var trackingArea: NSTrackingArea?
     private let hoverBar = HoverTitlebarView()
     private let debugHUD = DebugStatsHUDView()
+    private let scaleBadge = ScaleHUDView()
     private let dropOverlay = FileDropOverlayView()
+    private var scaleBadgeHideTask: Task<Void, Never>?
     private var isDebugHUDEnabled = false
     private var lastTelemetry: VideoStreamTelemetry?
     private var lastTelemetryIPCAt: CFAbsoluteTime = 0
@@ -904,6 +1034,9 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
 
         debugHUD.isHidden = true
         addSubview(debugHUD)
+
+        scaleBadge.isHidden = true
+        addSubview(scaleBadge)
 
         dropOverlay.isHidden = true
         addSubview(dropOverlay)
@@ -1147,6 +1280,36 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     }
 
     override var acceptsFirstResponder: Bool { true }
+    func showScaleBadge(scale: CGFloat, autoHideAfter delaySec: Double? = nil) {
+        scaleBadgeHideTask?.cancel()
+        scaleBadgeHideTask = nil
+        scaleBadge.update(scale: scale)
+        scaleBadge.alphaValue = 1.0
+        scaleBadge.isHidden = false
+        if let delaySec {
+            scaleBadgeHideTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(Int(delaySec * 1000)))
+                guard let self, !Task.isCancelled else { return }
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.2
+                    self.scaleBadge.animator().alphaValue = 0.0
+                } completionHandler: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.scaleBadge.alphaValue <= 0.01 else { return }
+                        self.scaleBadge.isHidden = true
+                    }
+                }
+            }
+        }
+    }
+
+    func hideScaleBadgeImmediately() {
+        scaleBadgeHideTask?.cancel()
+        scaleBadgeHideTask = nil
+        scaleBadge.isHidden = true
+        scaleBadge.alphaValue = 1.0
+    }
+
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -1169,6 +1332,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             height: barHeight
         )
         debugHUD.frame = NSRect(x: 10, y: 10, width: 368, height: 62)
+        scaleBadge.frame = NSRect(x: max(10, bounds.width - 76 - 10), y: 10, width: 76, height: 26)
         dropOverlay.frame = bounds
     }
 
@@ -2152,6 +2316,45 @@ private final class DebugStatsHUDView: NSView {
             frameKind
         )
         textLabel.stringValue = "\(line1)\n\(line2)\n\(line3)"
+    }
+}
+
+/// Translucent drop-zone overlay shown while dragging files/images over a remote proxy window.
+@MainActor
+private final class ScaleHUDView: NSView {
+    private let label = NSTextField(labelWithString: "100%")
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.72).cgColor
+        layer?.cornerRadius = 8
+        layer?.borderWidth = 0.5
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        label.textColor = .white
+        label.alignment = .center
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func layout() {
+        super.layout()
+        let h: CGFloat = 16
+        label.frame = NSRect(x: 4, y: (bounds.height - h) / 2, width: max(0, bounds.width - 8), height: h)
+    }
+
+    func update(scale: CGFloat) {
+        let pct = max(10, Int((scale * 100).rounded()))
+        label.stringValue = "\(pct)%"
     }
 }
 

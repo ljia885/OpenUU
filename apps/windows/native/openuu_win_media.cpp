@@ -14,6 +14,15 @@
 #include <dwmapi.h>
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
+#if defined(__has_include)
+#if __has_include(<dxgi1_6.h>)
+#include <dxgi1_6.h>
+#define OPENUU_HAS_DXGI1_6 1
+#endif
+#elif defined(_MSC_VER)
+#include <dxgi1_6.h>
+#define OPENUU_HAS_DXGI1_6 1
+#endif
 #include <objbase.h>
 #include <wrl/client.h>
 
@@ -819,6 +828,27 @@ void reset_dxgi_state(OpenUUDxgiCapturer *cap) {
     cap->device.Reset();
 }
 
+bool is_output_hdr_or_wcg(IDXGIOutput *output) {
+#if defined(OPENUU_HAS_DXGI1_6)
+    if (!output) return false;
+    ComPtr<IDXGIOutput6> output6;
+    if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6), reinterpret_cast<void **>(output6.GetAddressOf()))) && output6) {
+        DXGI_OUTPUT_DESC1 desc1 = {};
+        if (SUCCEEDED(output6->GetDesc1(&desc1))) {
+            // Standard SDR sRGB desktop reports DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 (0).
+            // When Windows HDR (G2084_NONE_P2020) or Win11 Auto Color Management / WCG (G10_NONE_P709,
+            // G22_NONE_P2020, etc.) is active, legacy IDXGIOutput1::DuplicateOutput() still returns an
+            // 8-bit DXGI_FORMAT_B8G8R8A8_UNORM surface with darkened/clipped luminance instead of
+            // failing the format check.
+            return desc1.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        }
+    }
+#else
+    (void)output;
+#endif
+    return false;
+}
+
 bool init_dxgi_duplication(OpenUUDxgiCapturer *cap) {
     if (!cap) return false;
     reset_dxgi_state(cap);
@@ -866,6 +896,14 @@ bool init_dxgi_duplication(OpenUUDxgiCapturer *cap) {
         }
     }
 
+    if (chosenOutput && is_output_hdr_or_wcg(chosenOutput.Get())) {
+        // Avoid creating a D3D11 device on HDR/WCG displays; use consistent SDR tone-mapped GDI capture
+        // and re-check periodically in case the user disables HDR/ACM later.
+        cap->reinitCooldownMs = 5000;
+        reset_dxgi_state(cap);
+        return false;
+    }
+
     D3D_FEATURE_LEVEL featureLevels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL actualLevel = D3D_FEATURE_LEVEL_11_0;
     HRESULT devHr = D3D11CreateDevice(
@@ -892,6 +930,11 @@ bool init_dxgi_duplication(OpenUUDxgiCapturer *cap) {
         if (FAILED(cap->device.As(&dxgiDevice)) ||
             FAILED(dxgiDevice->GetAdapter(&adapter)) ||
             FAILED(adapter->EnumOutputs(0, &output))) {
+            reset_dxgi_state(cap);
+            return false;
+        }
+        if (is_output_hdr_or_wcg(output.Get())) {
+            cap->reinitCooldownMs = 5000;
             reset_dxgi_state(cap);
             return false;
         }
@@ -1055,6 +1098,7 @@ bool try_init_encoder_mft(
         outType->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(enc->bitrate));
         outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         outType->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        outType->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
         outType->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
         outType->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
         MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(enc->width), static_cast<UINT32>(enc->height));
@@ -1081,6 +1125,7 @@ bool try_init_encoder_mft(
             for (int pass = 0; pass < 2 && !outSet; ++pass) {
                 if (pass == 1) {
                     outType->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+                    outType->DeleteItem(MF_MT_TRANSFER_FUNCTION);
                     outType->DeleteItem(MF_MT_YUV_MATRIX);
                     outType->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
                 }
@@ -1097,6 +1142,7 @@ bool try_init_encoder_mft(
                 outSet = true;
             } else {
                 outType->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+                outType->DeleteItem(MF_MT_TRANSFER_FUNCTION);
                 outType->DeleteItem(MF_MT_YUV_MATRIX);
                 outType->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
                 if (SUCCEEDED(mft->SetOutputType(outId, outType.Get(), 0))) {
@@ -1123,12 +1169,16 @@ bool try_init_encoder_mft(
                 MFSetAttributeRatio(avail.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(enc->fps), 1);
                 MFSetAttributeRatio(avail.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
                 avail->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+                avail->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+                avail->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
                 avail->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
                 avail->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
                 if (SUCCEEDED(mft->SetInputType(inId, avail.Get(), 0))) {
                     inSet = true;
                     break;
                 }
+                avail->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+                avail->DeleteItem(MF_MT_TRANSFER_FUNCTION);
                 avail->DeleteItem(MF_MT_YUV_MATRIX);
                 avail->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
                 if (SUCCEEDED(mft->SetInputType(inId, avail.Get(), 0))) {
@@ -1143,11 +1193,23 @@ bool try_init_encoder_mft(
                 nv12Type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
                 nv12Type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
                 nv12Type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+                nv12Type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+                nv12Type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+                nv12Type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+                nv12Type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
                 MFSetAttributeSize(nv12Type.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(enc->width), static_cast<UINT32>(enc->height));
                 MFSetAttributeRatio(nv12Type.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(enc->fps), 1);
                 MFSetAttributeRatio(nv12Type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
                 if (SUCCEEDED(mft->SetInputType(inId, nv12Type.Get(), 0))) {
                     inSet = true;
+                } else {
+                    nv12Type->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+                    nv12Type->DeleteItem(MF_MT_TRANSFER_FUNCTION);
+                    nv12Type->DeleteItem(MF_MT_YUV_MATRIX);
+                    nv12Type->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
+                    if (SUCCEEDED(mft->SetInputType(inId, nv12Type.Get(), 0))) {
+                        inSet = true;
+                    }
                 }
             }
         }
@@ -2649,6 +2711,32 @@ OPENUU_MEDIA_API int32_t openuu_dxgi_capturer_grab_bgra(
     }
 
     if (cap->dxgiValid && cap->duplication && cap->stagingTex) {
+        auto reuseStagingFrame = [&]() -> bool {
+            if (!cap->stagingValid || !cap->context) return false;
+            D3D11_MAPPED_SUBRESOURCE mapped = {};
+            if (FAILED(cap->context->Map(cap->stagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+                return false;
+            }
+            const uint8_t *srcBase = static_cast<const uint8_t *>(mapped.pData);
+            resample_bgra_area_bilinear(
+                srcBase,
+                static_cast<int32_t>(mapped.RowPitch),
+                cap->screenW,
+                cap->screenH,
+                out_bgra,
+                targetStride,
+                dst_width,
+                dst_height
+            );
+            cap->context->Unmap(cap->stagingTex.Get(), 0);
+            cap->lastDstW = dst_width;
+            cap->lastDstH = dst_height;
+            if (out_frame_hash) {
+                *out_frame_hash = compute_bgra_fast_hash(out_bgra, dst_width, dst_height, targetStride);
+            }
+            return true;
+        };
+
         ComPtr<IDXGIResource> desktopRes;
         DXGI_OUTDUPL_FRAME_INFO frameInfo = {};
         HRESULT hr = cap->duplication->AcquireNextFrame(16, &frameInfo, &desktopRes);
@@ -2657,36 +2745,27 @@ OPENUU_MEDIA_API int32_t openuu_dxgi_capturer_grab_bgra(
                 return 0; // Desktop unchanged
             }
             cap->forceInitialFrame = false;
-            if (cap->stagingValid && cap->context) {
-                D3D11_MAPPED_SUBRESOURCE mapped = {};
-                if (SUCCEEDED(cap->context->Map(cap->stagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
-                    const uint8_t *srcBase = static_cast<const uint8_t *>(mapped.pData);
-                    resample_bgra_area_bilinear(
-                        srcBase,
-                        static_cast<int32_t>(mapped.RowPitch),
-                        cap->screenW,
-                        cap->screenH,
-                        out_bgra,
-                        targetStride,
-                        dst_width,
-                        dst_height
-                    );
-                    cap->context->Unmap(cap->stagingTex.Get(), 0);
-                    cap->lastDstW = dst_width;
-                    cap->lastDstH = dst_height;
-                    if (out_frame_hash) {
-                        *out_frame_hash = compute_bgra_fast_hash(out_bgra, dst_width, dst_height, targetStride);
-                    }
-                    return 1;
-                }
+            if (reuseStagingFrame()) {
+                return 1;
             }
             // Right after desktop switch or DXGI re-init, the new desktop (e.g. static LogonUI) may have
             // finished painting before DuplicateOutput attached; fall through once to GDI BitBlt to grab it.
         } else if (SUCCEEDED(hr) && desktopRes) {
-            // Note: On initial AcquireNextFrame, LastPresentTime == 0 indicates a cursor-only update with an empty
-            // black desktop texture; release and fall through to GDI BitBlt so Frame #0 is immediately crisp & colorful.
+            // LastPresentTime == 0 indicates a cursor-only update with no new DWM desktop present.
+            // Only fall through to GDI BitBlt on Frame #0 before DXGI has populated stagingTex;
+            // once stagingValid is true, treat cursor-only updates as unchanged desktop (never
+            // interleave single GDI BitBlt frames into an active DXGI stream).
             if (frameInfo.LastPresentTime.QuadPart == 0) {
                 cap->duplication->ReleaseFrame();
+                if (cap->stagingValid) {
+                    if (!cap->forceInitialFrame) {
+                        return 0;
+                    }
+                    cap->forceInitialFrame = false;
+                    if (reuseStagingFrame()) {
+                        return 1;
+                    }
+                }
             } else {
                 ComPtr<ID3D11Texture2D> desktopTex;
                 bool copied = false;

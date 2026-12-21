@@ -1037,6 +1037,11 @@ public static class L10n
             "默认仅探测同 /24 网段内网地址。开启后在设备码建连竞速时会并发探测对端其他 RFC1918 私网地址（需 TLS 证书指纹匹配），适用于企业多 VLAN、大子网或路由器级 ZeroTier / EasyTier / WireGuard 异地组网。",
             "預設僅探測同 /24 網段內網位址。開啟後在設備碼建連競速時會並行探測對端其他 RFC1918 私網位址（需 TLS 憑證指紋匹配），適用於企業多 VLAN、大子網或路由器級 ZeroTier / EasyTier / WireGuard 異地組網。",
             "Probes only the same /24 subnet by default. Enable to race certificate-pinned QUIC probes to other RFC1918 private IPs during device-code connections (for enterprise multi-VLANs, large subnets, or router-level ZeroTier / EasyTier / WireGuard Site-to-Site VPNs)."),
+        ["net.lan_only"] = ("仅局域网 / 内网模式（隔离所有外网请求）", "僅區域網路 / 內網模式（隔離所有外網請求）", "LAN / Intranet-Only Mode (isolate all WAN requests)"),
+        ["net.lan_only_hint"] = (
+            "开启后彻底关闭公网寻址、中继、STUN 与在线更新检查，仅允许局域网 mDNS 发现及内网 / Tailscale / ZeroTier / WireGuard 等私网 IP 直连。",
+            "開啟後徹底關閉公網尋址、中繼、STUN 與線上更新檢查，僅允許區域網路 mDNS 發現及內網 / Tailscale / ZeroTier / WireGuard 等私網 IP 直連。",
+            "Completely disables WAN coordination, relays, STUN, and online update checks. Allows only LAN mDNS discovery and direct private/intranet/mesh-VPN IP connections (e.g. Tailscale, ZeroTier, WireGuard)."),
         ["net.use_public"] = ("使用公共服务域名", "使用公共服務網域", "Use Public Servers"),
         ["net.save_btn"] = ("保存网络配置", "儲存網路設定", "Save Network Config"),
         ["net.selfhost_title"] = ("🖧  自建专属机房 · AI 自动部署提示词", "🖧  自建專屬機房 · AI 自動部署提示詞", "🖧  Self-Host Relay · AI Deployment Prompt"),

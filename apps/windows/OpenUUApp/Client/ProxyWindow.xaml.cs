@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -41,6 +42,8 @@ public partial class ProxyWindow : Window
     private bool _pendingSysCommandIsResize;
     private bool _isUserBorderResizing;
     private bool _sizeMoveDidResize;
+    private bool _isProportionalScaleResize;
+    private double? _proportionalScaleFactor;
     private long _lastDpiChangedMs;
     private long _suppressResizeSendUntilMs;
     private const int WM_SYSCOMMAND = 0x0112;
@@ -51,6 +54,14 @@ public partial class ProxyWindow : Window
     private const int WM_DPICHANGED = 0x02E0;
     private const int SC_SIZE = 0xF000;
     private const int SC_MOVE = 0xF010;
+    private const int WMSZ_LEFT = 1;
+    private const int WMSZ_RIGHT = 2;
+    private const int WMSZ_TOP = 3;
+    private const int WMSZ_TOPLEFT = 4;
+    private const int WMSZ_TOPRIGHT = 5;
+    private const int WMSZ_BOTTOM = 6;
+    private const int WMSZ_BOTTOMLEFT = 7;
+    private const int WMSZ_BOTTOMRIGHT = 8;
     private const string DetachedBarRegPath = @"Software\OpenUU";
     private const string DetachedBarRegValue = "ProxyTitlebarDetached";
     private bool _isTitlebarDetached;
@@ -303,12 +314,37 @@ public partial class ProxyWindow : Window
                 _isUserBorderResizing = _pendingSysCommandIsResize;
                 _pendingSysCommandIsResize = false;
                 _sizeMoveDidResize = false;
+                _isProportionalScaleResize = _isUserBorderResizing && IsProportionalScaleModifierPressed();
+                if (_isUserBorderResizing && !_isProportionalScaleResize)
+                    _proportionalScaleFactor = null;
                 _settleAspectCts?.Cancel();
                 break;
 
             case WM_SIZING:
                 if (_isInSizeMoveLoop && !_isDraggingCapsuleMove && !_isDraggingFromDetachedBar)
+                {
+                    bool wasResizing = _isUserBorderResizing;
                     _isUserBorderResizing = true;
+                    if (!_isProportionalScaleResize && IsProportionalScaleModifierPressed())
+                    {
+                        _isProportionalScaleResize = true;
+                    }
+                    else if (!wasResizing && !_isProportionalScaleResize)
+                    {
+                        _proportionalScaleFactor = null;
+                    }
+
+                    if (_isProportionalScaleResize &&
+                        !IsFloatingPopover &&
+                        RemoteLogicalSize.Width > 10 &&
+                        RemoteLogicalSize.Height > 10 &&
+                        lParam != IntPtr.Zero)
+                    {
+                        ApplyProportionalSizingRect(wParam.ToInt32(), lParam);
+                        handled = true;
+                        return new IntPtr(1);
+                    }
+                }
                 break;
 
             case WM_MOVING:
@@ -319,20 +355,34 @@ public partial class ProxyWindow : Window
             case WM_EXITSIZEMOVE:
             {
                 bool wasBorderResize = _isUserBorderResizing && _sizeMoveDidResize;
+                bool wasProportionalScale = _isProportionalScaleResize;
                 _isInSizeMoveLoop = false;
                 _isUserBorderResizing = false;
+                _isProportionalScaleResize = false;
                 _pendingSysCommandIsResize = false;
                 _sizeMoveDidResize = false;
 
                 if (wasBorderResize && _hasAutoSized && _currentWindowId != 0 && WindowState == WindowState.Normal)
                 {
                     _lastUserResizeMs = Environment.TickCount64;
-                    if (_currentWindowId != MultiWindowCaptureManager.FullDesktopWindowId)
+                    if (wasProportionalScale)
                     {
-                        _lastResizeSentMs = _lastUserResizeMs;
-                        _bridge.SendResizeWindow(_currentWindowId, (float)ActualWidth, (float)ActualHeight);
+                        if (RemoteLogicalSize.Width > 10)
+                        {
+                            double scale = ActualWidth / RemoteLogicalSize.Width;
+                            _proportionalScaleFactor = Math.Abs(scale - 1.0) <= 0.015 ? null : scale;
+                        }
                     }
-                    ScheduleAspectSettleFallback();
+                    else
+                    {
+                        _proportionalScaleFactor = null;
+                        if (_currentWindowId != MultiWindowCaptureManager.FullDesktopWindowId)
+                        {
+                            _lastResizeSentMs = _lastUserResizeMs;
+                            _bridge.SendResizeWindow(_currentWindowId, (float)ActualWidth, (float)ActualHeight);
+                        }
+                        ScheduleAspectSettleFallback();
+                    }
                 }
                 else
                 {
@@ -349,6 +399,81 @@ public partial class ProxyWindow : Window
                 break;
         }
         return IntPtr.Zero;
+    }
+
+    private static bool IsProportionalScaleModifierPressed() =>
+        (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+
+    private void ApplyProportionalSizingRect(int edge, IntPtr rectPtr)
+    {
+        var rect = Marshal.PtrToStructure<Win32Interop.RECT>(rectPtr);
+        double aspect = RemoteLogicalSize.Width / RemoteLogicalSize.Height;
+        double dpi = _hwnd != IntPtr.Zero ? Math.Max(0.5, Win32Interop.GetDpiScale(_hwnd)) : 1.0;
+        int minW = Math.Max(160, (int)Math.Round(Math.Max(MinWidth, 160) * dpi));
+        int minH = Math.Max(100, (int)Math.Round(Math.Max(MinHeight, 100) * dpi));
+
+        int w = Math.Max(minW, rect.Width);
+        int h = Math.Max(minH, rect.Height);
+
+        switch (edge)
+        {
+            case WMSZ_LEFT:
+            case WMSZ_RIGHT:
+                h = (int)Math.Round(w / aspect);
+                if (h < minH)
+                {
+                    h = minH;
+                    w = (int)Math.Round(h * aspect);
+                }
+                if (edge == WMSZ_LEFT) rect.Left = rect.Right - w;
+                else rect.Right = rect.Left + w;
+                rect.Bottom = rect.Top + h;
+                break;
+
+            case WMSZ_TOP:
+            case WMSZ_BOTTOM:
+                w = (int)Math.Round(h * aspect);
+                if (w < minW)
+                {
+                    w = minW;
+                    h = (int)Math.Round(w / aspect);
+                }
+                if (edge == WMSZ_TOP) rect.Top = rect.Bottom - h;
+                else rect.Bottom = rect.Top + h;
+                rect.Right = rect.Left + w;
+                break;
+
+            default:
+            {
+                double rw = RemoteLogicalSize.Width;
+                double rh = RemoteLogicalSize.Height;
+                double scale = (w * rw + h * rh) / (rw * rw + rh * rh);
+                w = (int)Math.Round(rw * scale);
+                h = (int)Math.Round(rh * scale);
+                if (w < minW)
+                {
+                    w = minW;
+                    h = (int)Math.Round(w / aspect);
+                }
+                if (h < minH)
+                {
+                    h = minH;
+                    w = (int)Math.Round(h * aspect);
+                }
+                if (edge is WMSZ_TOPLEFT or WMSZ_BOTTOMLEFT)
+                    rect.Left = rect.Right - w;
+                else
+                    rect.Right = rect.Left + w;
+
+                if (edge is WMSZ_TOPLEFT or WMSZ_TOPRIGHT)
+                    rect.Top = rect.Bottom - h;
+                else
+                    rect.Bottom = rect.Top + h;
+                break;
+            }
+        }
+
+        Marshal.StructureToPtr(rect, rectPtr, false);
     }
 
     private Rect GetCurrentMonitorWorkAreaDip()
@@ -507,6 +632,7 @@ public partial class ProxyWindow : Window
         {
             ReleaseAllTrackedKeys();
             _currentWindowId = windowId;
+            _proportionalScaleFactor = null;
         }
         bool isDesktop = windowId == MultiWindowCaptureManager.FullDesktopWindowId;
         bool showWinKeys = isDesktop && string.Equals(_remoteHostOs, "windows", StringComparison.OrdinalIgnoreCase);
@@ -535,8 +661,11 @@ public partial class ProxyWindow : Window
                 var work = isInitialAutoSize ? SystemParameters.WorkArea : GetCurrentMonitorWorkAreaDip();
                 double maxW = Math.Max(320, work.Width - 40);
                 double maxH = Math.Max(240, work.Height - 40);
-                double targetW = logW;
-                double targetH = logH;
+                double activeScale = (!IsFloatingPopover && !isInitialAutoSize && _proportionalScaleFactor is double userScale)
+                    ? userScale
+                    : 1.0;
+                double targetW = Math.Round(logW * activeScale);
+                double targetH = Math.Round(logH * activeScale);
                 if (targetW > maxW || targetH > maxH)
                 {
                     double s = Math.Min(maxW / targetW, maxH / targetH);
@@ -622,6 +751,15 @@ public partial class ProxyWindow : Window
 
         _lastUserResizeMs = now;
         _sizeMoveDidResize = true;
+
+        if (_isProportionalScaleResize)
+        {
+            if (RemoteLogicalSize.Width > 10)
+            {
+                _proportionalScaleFactor = e.NewSize.Width / RemoteLogicalSize.Width;
+            }
+            return;
+        }
 
         if (_currentWindowId != MultiWindowCaptureManager.FullDesktopWindowId && now - _lastResizeSentMs >= 75)
         {

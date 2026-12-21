@@ -4,7 +4,13 @@ import { display, promptAction, window } from '@kit.ArkUI';
 import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
-import { normalizeTargetForConnect } from '../common/DeviceCodeFormatter';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import {
+  isDeviceCodeLike,
+  isNineDigitDeviceCode,
+  normalizeTargetForConnect,
+  sanitizePinInput
+} from '../common/DeviceCodeFormatter';
 import { formatLinkModeLabel, resolveEffectiveLang, translateCoreStatus } from '../common/I18n';
 import * as OpenUUNative from './NativeBridge';
 
@@ -106,6 +112,9 @@ interface DiagResultWire {
   local_tun_interface?: string;
 }
 
+const HILOG_DOMAIN: number = 0x3200;
+const HILOG_TAG: string = 'OpenUUOhos';
+
 function fnv1aHex(input: string): string {
   let h: number = 0x811c9dc5;
   for (let i = 0; i < input.length; i++) {
@@ -153,6 +162,7 @@ export class SessionStore {
   private userInitiatedDisconnect: boolean = false;
   private reconnectAttempts: number = 0;
   private reconnectTimerId: number = -1;
+  private appListRetryTimers: Array<number> = [];
   private rev: number = 1;
   private discoveryTimerId: number = -1;
   private resizeTimers: Map<number, number> = new Map<number, number>();
@@ -590,16 +600,18 @@ export class SessionStore {
   }
 
   upsertSavedDevice(target: string, pin: string, aliasHint: string): void {
-    const cleanTarget = target.trim();
+    const cleanTarget = normalizeTargetForConnect(target);
     if (cleanTarget.length === 0) {
       return;
     }
+    const cleanPin = sanitizePinInput(pin);
     const now = Date.now();
     for (let i = 0; i < this.savedDevices.length; i++) {
       const item = this.savedDevices[i];
-      if (item.target === cleanTarget) {
-        if (pin.trim().length > 0) {
-          item.pin = pin.trim();
+      if (normalizeTargetForConnect(item.target) === cleanTarget) {
+        item.target = cleanTarget;
+        if (cleanPin.length > 0) {
+          item.pin = cleanPin;
         }
         if (aliasHint.trim().length > 0) {
           item.alias = aliasHint.trim();
@@ -616,7 +628,7 @@ export class SessionStore {
     dev.id = `dev_${now}`;
     dev.target = cleanTarget;
     dev.alias = aliasHint.trim().length > 0 ? aliasHint.trim() : cleanTarget;
-    dev.pin = pin.trim();
+    dev.pin = cleanPin;
     dev.os = this.peerOs;
     dev.last_connected_ms = now;
     dev.online = true;
@@ -776,26 +788,102 @@ export class SessionStore {
     }
   }
 
+  isTrustedTarget(rawTarget: string): boolean {
+    const cleanTarget = normalizeTargetForConnect(rawTarget);
+    if (cleanTarget.length === 0) {
+      return false;
+    }
+    let savedEndpointId = '';
+    for (let i = 0; i < this.savedDevices.length; i++) {
+      const dev = this.savedDevices[i];
+      if (normalizeTargetForConnect(dev.target) === cleanTarget && dev.endpoint_id.length > 0) {
+        savedEndpointId = dev.endpoint_id;
+        break;
+      }
+    }
+    for (let i = 0; i < this.identity.trusted_peers.length; i++) {
+      const tp = this.identity.trusted_peers[i];
+      const tpCode = normalizeTargetForConnect(tp.device_code);
+      if (
+        (tpCode.length > 0 && tpCode === cleanTarget) ||
+        tp.device_id === cleanTarget ||
+        (tp.endpoint_id.length > 0 && (tp.endpoint_id === cleanTarget || tp.endpoint_id === savedEndpointId))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  findSavedPinForTarget(rawTarget: string): string {
+    const cleanTarget = normalizeTargetForConnect(rawTarget);
+    if (cleanTarget.length === 0) {
+      return '';
+    }
+    for (let i = 0; i < this.savedDevices.length; i++) {
+      const dev = this.savedDevices[i];
+      if (normalizeTargetForConnect(dev.target) === cleanTarget) {
+        const cleanPin = sanitizePinInput(dev.pin);
+        if (cleanPin.length > 0) {
+          return cleanPin;
+        }
+      }
+    }
+    return '';
+  }
+
   connectToTarget(target: string, pin: string): void {
     const cleanTarget = normalizeTargetForConnect(target);
     if (cleanTarget.length === 0 || this.connecting) {
+      return;
+    }
+    let cleanPin = sanitizePinInput(pin);
+    if (cleanPin.length === 0) {
+      const savedPin = this.findSavedPinForTarget(cleanTarget);
+      if (savedPin.length > 0) {
+        cleanPin = savedPin;
+      }
+    }
+    if (isDeviceCodeLike(cleanTarget) && !isNineDigitDeviceCode(cleanTarget) && !this.isTrustedTarget(cleanTarget)) {
+      this.statusText = '请输入完整的 9 位设备码';
+      this.toast('请输入完整的 9 位设备码');
+      this.bumpRevision();
+      return;
+    }
+    if (isNineDigitDeviceCode(cleanTarget) && cleanPin.length === 0 && !this.isTrustedTarget(cleanTarget)) {
+      this.statusText = '请输入访问密码 / PIN';
+      this.toast('请输入访问密码 / PIN');
+      this.bumpRevision();
       return;
     }
     if (this.reconnectTimerId !== -1) {
       clearTimeout(this.reconnectTimerId);
       this.reconnectTimerId = -1;
     }
+    this.cancelAppListRetryTimers();
     this.userInitiatedDisconnect = false;
     this.connecting = true;
+    this.connected = false;
+    this.remoteApps = [];
+    this.topologyWindows = [];
     this.linkMode = '';
     this.linkTransport = '';
     this.activeTarget = cleanTarget;
-    this.activePin = pin.trim();
+    this.activePin = cleanPin;
     this.statusText = `正在连接 ${cleanTarget}...`;
     this.appendLog(`Smart connect -> ${cleanTarget}`);
+    hilog.info(HILOG_DOMAIN, HILOG_TAG, 'connectToTarget -> %{public}s', cleanTarget);
     this.bumpRevision();
 
-    OpenUUNative.connectSmart(cleanTarget, 39481, this.activePin);
+    const rc = OpenUUNative.connectSmart(cleanTarget, 39481, this.activePin);
+    if (rc !== 0) {
+      this.connecting = false;
+      this.connected = false;
+      this.statusText = `连接失败 (错误码 ${rc})`;
+      hilog.error(HILOG_DOMAIN, HILOG_TAG, 'connectSmart immediate failure rc=%{public}d', rc);
+      this.toast(this.statusText);
+      this.bumpRevision();
+    }
   }
 
   private scheduleAutoReconnect(): void {
@@ -830,6 +918,7 @@ export class SessionStore {
       clearTimeout(this.reconnectTimerId);
       this.reconnectTimerId = -1;
     }
+    this.cancelAppListRetryTimers();
     if (this.connected && !this.isPcFormFactor() && this.prefs.snugEnabled) {
       this.forceRestoreAllRemoteWindows();
     }
@@ -864,9 +953,80 @@ export class SessionStore {
     OpenUUNative.setLocalAudioMuted(!this.prefs.audioEnabled);
   }
 
+  private cancelAppListRetryTimers(): void {
+    for (let i = 0; i < this.appListRetryTimers.length; i++) {
+      clearTimeout(this.appListRetryTimers[i]);
+    }
+    this.appListRetryTimers = [];
+  }
+
+  private scheduleAppListRetries(): void {
+    this.cancelAppListRetryTimers();
+    const retryDelays: Array<number> = [1000, 3000, 6000];
+    for (let i = 0; i < retryDelays.length; i++) {
+      const delay = retryDelays[i];
+      const tid = setTimeout(() => {
+        if (!this.connected || this.remoteApps.length > 0) {
+          return;
+        }
+        hilog.info(HILOG_DOMAIN, HILOG_TAG, 'Auto-retrying requestRemoteApps at +%{public}dms (remoteApps=0)', delay);
+        this.requestRemoteApps();
+      }, delay);
+      this.appListRetryTimers.push(tid);
+    }
+  }
+
+  private normalizeRemoteApps(rawApps: Array<RemoteAppSummary> | undefined): Array<RemoteAppSummary> {
+    if (!Array.isArray(rawApps)) {
+      return [];
+    }
+    const out: Array<RemoteAppSummary> = [];
+    for (let i = 0; i < rawApps.length; i++) {
+      const src = rawApps[i];
+      if (!src) {
+        continue;
+      }
+      const item = new RemoteAppSummary();
+      item.bundle_id = typeof src.bundle_id === 'string' ? src.bundle_id : '';
+      item.name = (typeof src.name === 'string' && src.name.length > 0)
+        ? src.name
+        : (item.bundle_id.length > 0 ? item.bundle_id : `App #${i + 1}`);
+      item.pid = typeof src.pid === 'number' ? src.pid : 0;
+      item.icon_png_b64 = typeof src.icon_png_b64 === 'string' ? src.icon_png_b64 : '';
+      item.is_installed_only = Boolean(src.is_installed_only);
+      item.mru_rank = typeof src.mru_rank === 'number' ? src.mru_rank : 0;
+      item.english_name = typeof src.english_name === 'string' ? src.english_name : item.name;
+      item.cannot_quit = Boolean(src.cannot_quit);
+      item.zoom_steps = typeof src.zoom_steps === 'number' ? src.zoom_steps : 0;
+      item.is_zoomable = src.is_zoomable !== undefined ? Boolean(src.is_zoomable) : true;
+
+      const wins: Array<RemoteAppWindowBrief> = [];
+      if (Array.isArray(src.windows)) {
+        for (let j = 0; j < src.windows.length; j++) {
+          const sw = src.windows[j];
+          if (!sw) {
+            continue;
+          }
+          const wb = new RemoteAppWindowBrief();
+          wb.window_id = typeof sw.window_id === 'number' ? sw.window_id : 0;
+          wb.title = typeof sw.title === 'string' ? sw.title : '';
+          wb.is_minimized = Boolean(sw.is_minimized);
+          wb.is_fullscreen = Boolean(sw.is_fullscreen);
+          wb.location_hint = typeof sw.location_hint === 'string' ? sw.location_hint : '';
+          wins.push(wb);
+        }
+      }
+      item.windows = wins;
+      item.window_count = typeof src.window_count === 'number' ? src.window_count : wins.length;
+      out.push(item);
+    }
+    return out;
+  }
+
   requestRemoteApps(): void {
     if (this.connected) {
-      OpenUUNative.requestAppList(true);
+      const rc = OpenUUNative.requestAppList(true);
+      hilog.info(HILOG_DOMAIN, HILOG_TAG, 'requestRemoteApps(includeInstalled=true) -> rc=%{public}d', rc);
     }
   }
 
@@ -1529,13 +1689,24 @@ export class SessionStore {
       this.toast('请先输入 9 位设备码、IP:端口 或 openuu:// 连接串');
       return;
     }
+    let cleanPin = sanitizePinInput(pin);
+    if (cleanPin.length === 0) {
+      const savedPin = this.findSavedPinForTarget(clean);
+      if (savedPin.length > 0) {
+        cleanPin = savedPin;
+      }
+    }
+    if (isNineDigitDeviceCode(clean) && cleanPin.length === 0 && !this.isTrustedTarget(clean)) {
+      this.toast('请输入访问密码 / PIN');
+      return;
+    }
     this.diag = new LinkDiagSummary();
     this.diag.running = true;
     this.diag.target = clean;
     this.diag.progressStep = '正在探测目标设备（5 层链路竞速）...';
     this.appendLog(`Link diagnosis started -> ${clean}`);
     this.bumpRevision();
-    const rc = OpenUUNative.diagnoseTarget(clean, 39481, pin.trim());
+    const rc = OpenUUNative.diagnoseTarget(clean, 39481, cleanPin);
     if (rc !== 0) {
       this.diag.running = false;
       this.diag.ok = false;
@@ -1580,12 +1751,68 @@ export class SessionStore {
     OpenUUNative.sendHostScreenPowerReq(wantOff);
   }
 
+  private handleSessionConnected(rawStatus: string): void {
+    let hostAlias = '';
+    const colonIdx = rawStatus.indexOf(':');
+    if (colonIdx >= 0 && colonIdx + 1 < rawStatus.length) {
+      const after = rawStatus.substring(colonIdx + 1).trim();
+      const parenIdx = after.lastIndexOf(' (');
+      hostAlias = (parenIdx > 0 ? after.substring(0, parenIdx) : after).trim();
+    }
+    this.connecting = false;
+    this.connected = true;
+    this.reconnectAttempts = 0;
+    this.refreshIdentity();
+    this.upsertSavedDevice(this.activeTarget, this.activePin, hostAlias);
+    this.syncSavedDeviceNamesFromKnownSources();
+    this.applyStreamAndAudioPreferences();
+    this.requestRemoteApps();
+    this.scheduleAppListRetries();
+    // Re-subscribe any already-open independent windows after auto-reconnect
+    for (let i = 0; i < this.activeWindows.length; i++) {
+      const w = this.activeWindows[i];
+      if (w.windowId > 0) {
+        OpenUUNative.startRemoteSession(w.bundleId, w.windowId);
+        OpenUUNative.requestKeyframe(w.windowId);
+      }
+    }
+    hilog.info(
+      HILOG_DOMAIN,
+      HILOG_TAG,
+      'Session connected target=%{public}s host=%{public}s; requested app list + retries armed',
+      this.activeTarget,
+      hostAlias
+    );
+  }
+
   private onNativeEvent(kind: string, payload: string): void {
     if (kind === 'status') {
       this.statusText = translateCoreStatus(this.prefs.language, payload);
       this.appendLog(`[Status] ${payload}`);
       const lower = payload.toLowerCase();
+      if (lower.indexOf('connected to host:') === 0) {
+        this.handleSessionConnected(payload);
+        this.bumpRevision();
+        return;
+      }
+      if (lower.indexOf('connect failed:') === 0) {
+        this.cancelAppListRetryTimers();
+        this.connected = false;
+        this.connecting = false;
+        const isAuthRejected = payload.indexOf('设备代码不存在或访问密码错误') >= 0 ||
+          lower.indexOf('rejected') >= 0 ||
+          lower.indexOf('invalid pin') >= 0;
+        hilog.warn(HILOG_DOMAIN, HILOG_TAG, 'Connect failed: %{public}s', payload);
+        if (!this.userInitiatedDisconnect && this.reconnectAttempts > 0 && !isAuthRejected) {
+          this.scheduleAutoReconnect();
+        } else {
+          this.toast(this.statusText);
+        }
+        this.bumpRevision();
+        return;
+      }
       if (lower.indexOf('disconnected from host') >= 0 || lower === 'disconnected') {
+        this.cancelAppListRetryTimers();
         const wasConnected = this.connected;
         this.connected = false;
         this.connecting = false;
@@ -1598,40 +1825,25 @@ export class SessionStore {
     }
 
     if (kind === 'connect_result') {
-      this.connecting = false;
       try {
         const res = JSON.parse(payload) as ConnectResultWire;
         const rc = res.rc ?? -1;
-        if (rc === 0) {
-          this.connected = true;
-          this.reconnectAttempts = 0;
-          this.statusText = `已连接 (${this.activeTarget})`;
-          this.refreshIdentity();
-          this.upsertSavedDevice(this.activeTarget, this.activePin, '');
-          this.syncSavedDeviceNamesFromKnownSources();
-          this.applyStreamAndAudioPreferences();
-          this.requestRemoteApps();
-          // Re-subscribe any already-open independent windows after auto-reconnect
-          for (let i = 0; i < this.activeWindows.length; i++) {
-            const w = this.activeWindows[i];
-            if (w.windowId > 0) {
-              OpenUUNative.startRemoteSession(w.bundleId, w.windowId);
-              OpenUUNative.requestKeyframe(w.windowId);
-            }
-          }
-        } else {
+        if (rc !== 0) {
+          this.cancelAppListRetryTimers();
+          this.connecting = false;
           this.connected = false;
           this.statusText = `连接失败 (错误码 ${rc})`;
+          hilog.warn(HILOG_DOMAIN, HILOG_TAG, 'connect_result error rc=%{public}d', rc);
           if (!this.userInitiatedDisconnect && this.reconnectAttempts > 0) {
             this.scheduleAutoReconnect();
           } else {
             this.toast(this.statusText);
           }
+          this.bumpRevision();
         }
       } catch (_) {
-        this.connected = false;
+        // Ignore malformed payload
       }
-      this.bumpRevision();
       return;
     }
 
@@ -1791,7 +2003,26 @@ export class SessionStore {
       const t = evt.type ?? '';
 
       if (t === 'list_apps_resp') {
-        this.remoteApps = Array.isArray(evt.apps) ? evt.apps : [];
+        this.remoteApps = this.normalizeRemoteApps(evt.apps);
+        let runningCount = 0;
+        for (let i = 0; i < this.remoteApps.length; i++) {
+          if (!this.remoteApps[i].is_installed_only) {
+            runningCount += 1;
+          }
+        }
+        const installedCount = this.remoteApps.length - runningCount;
+        hilog.info(
+          HILOG_DOMAIN,
+          HILOG_TAG,
+          'list_apps_resp parsed: total=%{public}d running=%{public}d installed=%{public}d',
+          this.remoteApps.length,
+          runningCount,
+          installedCount
+        );
+        this.appendLog(`Remote apps loaded: ${runningCount} active, ${installedCount} installed`);
+        if (this.remoteApps.length > 0) {
+          this.cancelAppListRetryTimers();
+        }
         // Auto-open full desktop on first mobile connect if no window is active yet
         if (!this.isPcFormFactor() && this.activeWindows.length === 0) {
           let openedFirst = false;
@@ -1904,8 +2135,8 @@ export class SessionStore {
         }
         return;
       }
-    } catch (_) {
-      // Ignore unrecognized control payload
+    } catch (err) {
+      hilog.error(HILOG_DOMAIN, HILOG_TAG, 'handleControlEvent error: %{public}s', String(err));
     }
   }
 

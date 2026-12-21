@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION" 2>/dev/null || echo "0.12.3")"
-APP_BUILD="1203"
+APP_VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION" 2>/dev/null || echo "0.12.5")"
+APP_BUILD="1205"
 export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.cargo/bin:$PATH"
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/openuu-clang-cache}"
 
@@ -256,7 +256,11 @@ fi
 
   if [ -n "$SIGN_ID" ]; then
     echo "==> Signing with persistent certificate: $SIGN_ID"
-    codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+    if [[ "$SIGN_ID" == "Developer ID Application:"* ]]; then
+      codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$APP_DIR"
+    else
+      codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+    fi
   else
     echo "==> WARNING: No persistent code-signing certificate found; falling back to ad-hoc signing (TCC permissions will reset on rebuild)."
     codesign --force --deep --sign - "$APP_DIR"

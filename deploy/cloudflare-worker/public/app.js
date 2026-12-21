@@ -641,7 +641,17 @@
       const dlRole = heroDownloadRole();
       heroBtn.setAttribute("data-dl-role", dlRole);
       const target = document.querySelector(`a[data-dl-link="${dlRole}"]`);
-      if (target) heroBtn.href = target.href;
+      if (target) {
+        heroBtn.href = target.href;
+        // Store listings (App Store, AppGallery) open in a new tab; direct downloads stay in place.
+        if (target.target === "_blank") {
+          heroBtn.target = "_blank";
+          heroBtn.rel = target.rel || "noopener noreferrer";
+        } else {
+          heroBtn.removeAttribute("target");
+          heroBtn.removeAttribute("rel");
+        }
+      }
     }
 
     // When the Web client is already the primary action, don't repeat it.
@@ -842,7 +852,9 @@
   function planMirrorProbe(assets, map) {
     // Prefer tiny SHA256SUMS.txt so GitHub (no-cors) can be raced fairly without downloading a large binary.
     const shaAsset = assets.find((a) => /^SHA256SUMS\.txt$/i.test(a.name || ""));
-    const primaryAsset = shaAsset || map[detectedOS] || map.macos || map.windows || assets[0];
+    // iOS's primary link is the App Store, so probe with the mirrored .ipa instead.
+    const osAsset = detectedOS === "ios" ? map["ios-ipa"] : map[detectedOS];
+    const primaryAsset = shaAsset || osAsset || map.macos || map.windows || assets[0];
     if (!primaryAsset || !Array.isArray(primaryAsset.download_urls) || primaryAsset.download_urls.length < 2) {
       return null;
     }
@@ -1150,7 +1162,8 @@
       "linux-tar": assets.find((a) => /linux.*(x86_64|amd64).*\.tar\.gz$/i.test(a.name)),
       "linux-arm64-tar": assets.find((a) => /linux.*(arm64|aarch64).*\.tar\.gz$/i.test(a.name)),
       android: assets.find((a) => /\.apk$/i.test(a.name)),
-      ios: assets.find((a) => /\.ipa$/i.test(a.name)),
+      // `ios` is the App Store listing; only the sideload .ipa follows the mirrors.
+      "ios-ipa": assets.find((a) => /\.ipa$/i.test(a.name)),
       "web-zip": assets.find((a) => /web-client.*\.zip$/i.test(a.name)),
       "harmonyos-hap":
         assets.find((a) => /harmonyos.*\.hap$/i.test(a.name)) || assets.find((a) => /\.hap$/i.test(a.name)),

@@ -534,6 +534,7 @@ public partial class MainWindow : Window
                 WanInsecureCheck.IsChecked = _state.WanAllowInsecureTls;
                 WanDirectInterfaceCheck.IsChecked = _state.WanAllowDirectInterface;
                 WanCrossSubnetCheck.IsChecked = _state.WanAllowCrossSubnetLan;
+                WanLanOnlyCheck.IsChecked = _state.WanLanOnly;
             }
         }
         finally
@@ -2317,7 +2318,8 @@ public partial class MainWindow : Window
         _wanFormDirty = !_state.SaveWanSettings(new WanConfigModel
         {
             AllowDirectInterface = _state.WanAllowDirectInterface,
-            AllowCrossSubnetLan = _state.WanAllowCrossSubnetLan
+            AllowCrossSubnetLan = _state.WanAllowCrossSubnetLan,
+            LanOnly = false
         });
         SyncAllFromState();
     }
@@ -2332,7 +2334,8 @@ public partial class MainWindow : Window
             EnablePublicFallback = WanFallbackCheck.IsChecked == true,
             AllowInsecureTls = WanInsecureCheck.IsChecked == true,
             AllowDirectInterface = WanDirectInterfaceCheck.IsChecked == true,
-            AllowCrossSubnetLan = WanCrossSubnetCheck.IsChecked == true
+            AllowCrossSubnetLan = WanCrossSubnetCheck.IsChecked == true,
+            LanOnly = WanLanOnlyCheck.IsChecked == true
         });
         SyncAllFromState();
     }

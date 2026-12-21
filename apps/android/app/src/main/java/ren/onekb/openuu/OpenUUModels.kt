@@ -361,7 +361,8 @@ data class WanConfig(
     val relayAuthToken: String = "",
     val enablePublicFallback: Boolean = true,
     val allowInsecureTls: Boolean = false,
-    val allowCrossSubnetLan: Boolean = false
+    val allowCrossSubnetLan: Boolean = false,
+    val lanOnly: Boolean = false
 ) {
     fun toJson(): String = JSONObject().apply {
         put("coord_url", coordUrl.trim())
@@ -370,6 +371,7 @@ data class WanConfig(
         put("enable_public_fallback", enablePublicFallback)
         put("allow_insecure_tls", allowInsecureTls)
         put("allow_cross_subnet_lan", allowCrossSubnetLan)
+        put("lan_only", lanOnly)
     }.toString()
 
     // Play accepts verified HTTPS only, including every entry of a relay list.
@@ -398,7 +400,8 @@ data class WanConfig(
                 relayAuthToken = obj.optString("relay_auth_token", ""),
                 enablePublicFallback = obj.optBoolean("enable_public_fallback", true),
                 allowInsecureTls = obj.optBoolean("allow_insecure_tls", false),
-                allowCrossSubnetLan = obj.optBoolean("allow_cross_subnet_lan", false)
+                allowCrossSubnetLan = obj.optBoolean("allow_cross_subnet_lan", false),
+                lanOnly = obj.optBoolean("lan_only", false)
             )
         }
     }

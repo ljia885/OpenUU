@@ -2,7 +2,11 @@ import * as OpenUUNative from '../service/NativeBridge';
 
 import {
   formatDeviceCodeDisplay,
-  formatDeviceCodeInput
+  formatDeviceCodeInput,
+  isDeviceCodeLike,
+  isNineDigitDeviceCode,
+  normalizeTargetForConnect,
+  sanitizePinInput
 } from '../common/DeviceCodeFormatter';
 import {
   formatLinkModeLabel,
@@ -31,6 +35,8 @@ import {
   WanConfigModel
 } from '../model/Models';
 import { SessionStore } from '../service/SessionStore';
+
+const HARMONY_APP_VERSION: string = '0.12.5';
 
 // macOS / HarmonyOS NEXT refined neutral light palette
 const C_CANVAS: string = '#F5F6F8';
@@ -225,7 +231,7 @@ struct Index {
   @State private currentTab: number = 0;
   @State private targetInput: string = '';
   @State private pinInput: string = '';
-  @State private revealPin: boolean = false;
+  @State private revealPin: boolean = true;
   @State private diagTargetInput: string = '';
   @State private diagPinInput: string = '';
   @State private autoOpenDesktopAfterConnect: boolean = false;
@@ -307,6 +313,7 @@ struct Index {
   @State private relayTokenEdit: string = '';
   @State private publicFallbackEdit: boolean = true;
   @State private crossSubnetLanEdit: boolean = false;
+  @State private lanOnlyEdit: boolean = false;
 
   // Community group chat & announcements reactive mirror
   @State private communityFeed: CommunityFeedModel | null = null;
@@ -327,6 +334,7 @@ struct Index {
     this.relayTokenEdit = store.identity.wan_config.relay_auth_token;
     this.publicFallbackEdit = store.identity.wan_config.enable_public_fallback;
     this.crossSubnetLanEdit = store.identity.wan_config.allow_cross_subnet_lan ?? false;
+    this.lanOnlyEdit = store.identity.wan_config.lan_only ?? false;
   }
 
   private syncStoreState(): void {
@@ -406,14 +414,77 @@ struct Index {
     return tr(this.prefLang, key);
   }
 
+  private isDiagTargetSelected(devTarget: string): boolean {
+    const a = normalizeTargetForConnect(devTarget);
+    const b = normalizeTargetForConnect(this.diagTargetInput);
+    return a.length > 0 && a === b;
+  }
+
+  private onTargetInputSubmit(): void {
+    const cleanTarget = normalizeTargetForConnect(this.targetInput);
+    if (cleanTarget.length === 0 || this.connecting) {
+      return;
+    }
+    const store = SessionStore.getInstance();
+    const cleanPin = sanitizePinInput(this.pinInput);
+    if (
+      cleanPin.length > 0 ||
+      !isNineDigitDeviceCode(cleanTarget) ||
+      store.isTrustedTarget(cleanTarget) ||
+      store.findSavedPinForTarget(cleanTarget).length > 0
+    ) {
+      this.startConnect(false);
+      return;
+    }
+    store.statusText = '请继续输入访问密码';
+    store.toast('请继续输入访问密码');
+    store.bumpRevision();
+    try {
+      this.getUIContext().getFocusController().requestFocus('connect_pin_input');
+    } catch (_) {
+      // Ignore focus request error if unavailable
+    }
+  }
+
   private startConnect(autoOpenDesktop: boolean): void {
-    const clean = this.targetInput.trim();
-    if (clean.length === 0 || this.connecting) {
+    const cleanTarget = normalizeTargetForConnect(this.targetInput);
+    if (cleanTarget.length === 0 || this.connecting) {
+      return;
+    }
+    const store = SessionStore.getInstance();
+    let cleanPin = sanitizePinInput(this.pinInput);
+    if (cleanPin.length === 0) {
+      const savedPin = store.findSavedPinForTarget(cleanTarget);
+      if (savedPin.length > 0) {
+        cleanPin = savedPin;
+        this.pinInput = savedPin;
+      }
+    }
+    if (isDeviceCodeLike(cleanTarget) && !isNineDigitDeviceCode(cleanTarget) && !store.isTrustedTarget(cleanTarget)) {
+      store.statusText = '请输入完整的 9 位设备码';
+      store.toast('请输入完整的 9 位设备码');
+      store.bumpRevision();
+      try {
+        this.getUIContext().getFocusController().requestFocus('connect_target_input');
+      } catch (_) {
+        // Ignore
+      }
+      return;
+    }
+    if (isNineDigitDeviceCode(cleanTarget) && cleanPin.length === 0 && !store.isTrustedTarget(cleanTarget)) {
+      store.statusText = '请输入访问密码 / PIN';
+      store.toast('请输入访问密码 / PIN');
+      store.bumpRevision();
+      try {
+        this.getUIContext().getFocusController().requestFocus('connect_pin_input');
+      } catch (_) {
+        // Ignore
+      }
       return;
     }
     this.autoOpenDesktopAfterConnect = autoOpenDesktop;
     this.mobileSessionMinimized = false;
-    SessionStore.getInstance().connectToTarget(clean, this.pinInput);
+    store.connectToTarget(cleanTarget, cleanPin);
   }
 
   private onlineDeviceCount(): number {
@@ -880,39 +951,38 @@ struct Index {
       }
       .width('100%')
 
-      // Target device code / IP / ticket input (auto-formatted 3-digit groups like macOS)
+      // Target device code / IP / ticket input (keep raw typed input so PC physical keyboard & Ctrl+V never jump caret)
       Column({ space: 6 }) {
         Text('目标设备码 / IP 地址 / 连接串')
           .fieldLabel()
 
         TextInput({ placeholder: '例如 601 550 599 或 192.168.1.8:39481', text: this.targetInput })
+          .id('connect_target_input')
           .macField(40)
           .fontSize(15)
           .fontFamily('monospace')
           .onChange((v: string) => {
-            const formatted = formatDeviceCodeInput(v);
-            if (formatted !== this.targetInput) {
-              this.targetInput = formatted;
-            }
+            this.targetInput = v;
           })
           .onSubmit(() => {
-            this.startConnect(false);
+            this.onTargetInputSubmit();
           })
       }
       .alignItems(HorizontalAlign.Start)
       .width('100%')
 
-      // Password / PIN input with reveal toggle
+      // Password / PIN input with reveal toggle (defaults to revealed Normal mode for PC paste & visual confirmation)
       Column({ space: 6 }) {
         Text('访问密码 / 临时 PIN（受信任设备可留空）')
           .fieldLabel()
 
         Row({ space: 8 }) {
           TextInput({ placeholder: this.t('conn.pin_ph'), text: this.pinInput })
+            .id('connect_pin_input')
             .macField(40)
             .layoutWeight(1)
             .fontSize(14)
-            .fontFamily('monospace')
+            .fontFamily(this.revealPin ? 'monospace' : 'HarmonyOS Sans')
             .type(this.revealPin ? InputType.Normal : InputType.Password)
             .showPasswordIcon(false)
             .onChange((v: string) => {
@@ -953,7 +1023,7 @@ struct Index {
             .layoutWeight(1)
             .fontSize(13.5)
             .backgroundColor(this.connecting ? C_ACCENT_PRESSED_BG : C_ACCENT)
-            .enabled(!this.connecting && this.targetInput.trim().length > 0)
+            .enabled(!this.connecting && normalizeTargetForConnect(this.targetInput).length > 0)
             .onClick(() => {
               this.startConnect(false);
             })
@@ -963,7 +1033,7 @@ struct Index {
               .btnSecondary(40)
               .fontSize(13)
               .padding({ left: 16, right: 16 })
-              .enabled(!this.connecting && this.targetInput.trim().length > 0)
+              .enabled(!this.connecting && normalizeTargetForConnect(this.targetInput).length > 0)
               .onClick(() => {
                 this.startConnect(true);
               })
@@ -1552,7 +1622,7 @@ struct Index {
                       .fontSize(12)
                       .fontWeight(FontWeight.Medium)
                       .fontColor(
-                        formatDeviceCodeInput(dev.target) === this.diagTargetInput ? C_ACCENT : C_TEXT_PRI
+                        this.isDiagTargetSelected(dev.target) ? C_ACCENT : C_TEXT_PRI
                       )
                     Text(formatDeviceCodeDisplay(dev.target))
                       .fontSize(11)
@@ -1562,11 +1632,11 @@ struct Index {
                   .height(32)
                   .padding({ left: 12, right: 12 })
                   .backgroundColor(
-                    formatDeviceCodeInput(dev.target) === this.diagTargetInput ? C_ACCENT_SOFT : C_CARD
+                    this.isDiagTargetSelected(dev.target) ? C_ACCENT_SOFT : C_CARD
                   )
                   .border({
-                    width: formatDeviceCodeInput(dev.target) === this.diagTargetInput ? 1 : 0.8,
-                    color: formatDeviceCodeInput(dev.target) === this.diagTargetInput ? C_ACCENT : C_INPUT_BORDER
+                    width: this.isDiagTargetSelected(dev.target) ? 1 : 0.8,
+                    color: this.isDiagTargetSelected(dev.target) ? C_ACCENT : C_INPUT_BORDER
                   })
                   .borderRadius(16)
                   .onClick(() => {
@@ -1590,20 +1660,35 @@ struct Index {
         Row({ space: 10 }) {
           Column({ space: 6 }) {
             Text('目标设备').fieldLabel()
-            TextInput({ placeholder: '输入 9 位设备码（自动三段空格）或 IP:端口', text: this.diagTargetInput })
+            TextInput({ placeholder: '输入 9 位设备码或 IP:端口', text: this.diagTargetInput })
+              .id('diag_target_input')
               .macField(40)
               .fontSize(14.5)
               .fontFamily('monospace')
               .onChange((v: string) => {
-                const formatted = formatDeviceCodeInput(v);
-                if (formatted !== this.diagTargetInput) {
-                  this.diagTargetInput = formatted;
-                }
+                this.diagTargetInput = v;
               })
               .onSubmit(() => {
+                const store = SessionStore.getInstance();
                 const tgt = this.diagTargetInput.trim().length > 0 ? this.diagTargetInput : this.targetInput;
-                const pin = this.diagPinInput.trim().length > 0 ? this.diagPinInput : this.pinInput;
-                SessionStore.getInstance().runTargetDiagnosis(tgt, pin);
+                const cleanTgt = normalizeTargetForConnect(tgt);
+                const rawPin = sanitizePinInput(this.diagPinInput).length > 0 ? this.diagPinInput : this.pinInput;
+                const cleanPin = sanitizePinInput(rawPin);
+                if (
+                  isNineDigitDeviceCode(cleanTgt) &&
+                  cleanPin.length === 0 &&
+                  !store.isTrustedTarget(cleanTgt) &&
+                  store.findSavedPinForTarget(cleanTgt).length === 0
+                ) {
+                  store.toast('请继续输入访问密码');
+                  try {
+                    this.getUIContext().getFocusController().requestFocus('diag_pin_input');
+                  } catch (_) {
+                    // Ignore
+                  }
+                  return;
+                }
+                store.runTargetDiagnosis(tgt, cleanPin);
               })
           }
           .alignItems(HorizontalAlign.Start)
@@ -1612,11 +1697,18 @@ struct Index {
           Column({ space: 6 }) {
             Text('访问密码').fieldLabel()
             TextInput({ placeholder: this.t('conn.pin_ph'), text: this.diagPinInput })
+              .id('diag_pin_input')
               .macField(40)
               .fontSize(14)
-              .fontFamily('monospace')
-              .type(InputType.Password)
+              .fontFamily(this.revealPin ? 'monospace' : 'HarmonyOS Sans')
+              .type(this.revealPin ? InputType.Normal : InputType.Password)
+              .showPasswordIcon(false)
               .onChange((v: string) => { this.diagPinInput = v; })
+              .onSubmit(() => {
+                const tgt = this.diagTargetInput.trim().length > 0 ? this.diagTargetInput : this.targetInput;
+                const pin = sanitizePinInput(this.diagPinInput).length > 0 ? this.diagPinInput : this.pinInput;
+                SessionStore.getInstance().runTargetDiagnosis(tgt, pin);
+              })
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
@@ -1630,9 +1722,10 @@ struct Index {
             .backgroundColor(this.diagRunning ? C_ACCENT_PRESSED_BG : C_ACCENT)
             .enabled(!this.diagRunning)
             .onClick(() => {
-              const tgt = this.diagTargetInput.trim().length > 0 ? this.diagTargetInput : this.targetInput;
-              const pin = this.diagPinInput.trim().length > 0 ? this.diagPinInput : this.pinInput;
-              if (tgt.trim().length > 0 && this.diagTargetInput.trim().length === 0) {
+              const hasDiagTgt = normalizeTargetForConnect(this.diagTargetInput).length > 0;
+              const tgt = hasDiagTgt ? this.diagTargetInput : this.targetInput;
+              const pin = sanitizePinInput(this.diagPinInput).length > 0 ? this.diagPinInput : this.pinInput;
+              if (!hasDiagTgt && normalizeTargetForConnect(tgt).length > 0) {
                 this.diagTargetInput = formatDeviceCodeInput(tgt);
               }
               SessionStore.getInstance().runTargetDiagnosis(tgt, pin);
@@ -2002,6 +2095,23 @@ struct Index {
         }
         .width('100%')
 
+        Row({ space: 10 }) {
+          Column({ space: 2 }) {
+            Text('仅局域网 / 内网模式（隔离所有外网请求）')
+              .fontSize(13)
+              .fontColor(C_TEXT_PRI)
+            Text('彻底关闭公网寻址与中继，仅允许局域网 mDNS 及内网/Tailscale 等私网 IP 直连')
+              .fontSize(11.5)
+              .fontColor(C_TEXT_SEC)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.lanOnlyEdit })
+            .selectedColor(C_ACCENT)
+            .onChange((val: boolean) => { this.lanOnlyEdit = val; })
+        }
+        .width('100%')
+
         Row() {
           Blank()
           Button('保存并应用配置')
@@ -2017,6 +2127,7 @@ struct Index {
               cfg.allow_insecure_tls = store.identity.wan_config.allow_insecure_tls ?? false;
               cfg.allow_direct_interface = store.identity.wan_config.allow_direct_interface ?? false;
               cfg.allow_cross_subnet_lan = this.crossSubnetLanEdit;
+              cfg.lan_only = this.lanOnlyEdit;
               const ok = store.updateWanConfig(cfg);
               store.toast(ok ? 'WAN 网络配置已保存' : '配置保存失败');
             })
@@ -2241,7 +2352,7 @@ struct Index {
         this.CardTitle({
           icon: $r('sys.symbol.checkmark_shield'),
           title: this.t('settings.about'),
-          subtitle: `OpenUU for HarmonyOS · v0.12.1 (Core v${this.coreVersion})`,
+          subtitle: `OpenUU for HarmonyOS · v${HARMONY_APP_VERSION} (Core v${this.coreVersion})`,
           tone: 'green'
         })
 
@@ -2335,7 +2446,7 @@ struct Index {
                 .fontSize(15)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(C_TEXT_PRI)
-              Text(`v${this.coreVersion}`)
+              Text(`v${HARMONY_APP_VERSION}`)
                 .fontSize(9.5)
                 .fontFamily('monospace')
                 .fontColor(C_TEXT_SEC)

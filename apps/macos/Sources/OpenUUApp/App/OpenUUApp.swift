@@ -380,6 +380,7 @@ final class AppState: ObservableObject {
     @Published var wanAllowInsecureTLS: Bool = false
     @Published private(set) var wanAllowDirectInterface = false
     @Published private(set) var wanAllowCrossSubnetLan = false
+    @Published private(set) var wanLanOnly = false
     @Published private(set) var hostLink: SessionLink?
 
     private var discoveryTimer: Timer?
@@ -1056,7 +1057,8 @@ final class AppState: ObservableObject {
             enable_public_fallback: wanEnablePublicFallback,
             allow_insecure_tls: wanAllowInsecureTLS,
             allow_direct_interface: wanAllowDirectInterface,
-            allow_cross_subnet_lan: wanAllowCrossSubnetLan
+            allow_cross_subnet_lan: wanAllowCrossSubnetLan,
+            lan_only: wanLanOnly
         )
     }
 
@@ -1395,6 +1397,10 @@ final class AppState: ObservableObject {
             if wanAllowCrossSubnetLan != nextCross {
                 wanAllowCrossSubnetLan = nextCross
             }
+            let nextLanOnly = snap.wan_config.lan_only ?? false
+            if wanLanOnly != nextLanOnly {
+                wanLanOnly = nextLanOnly
+            }
         }
     }
 
@@ -1419,15 +1425,19 @@ final class AppState: ObservableObject {
     @discardableResult
     func saveWanSettings(
         allowDirectInterface: Bool? = nil,
-        allowCrossSubnetLan: Bool? = nil
+        allowCrossSubnetLan: Bool? = nil,
+        lanOnly: Bool? = nil
     ) -> Bool {
         var cfg = currentWanConfigModel()
         let requestedDirect = allowDirectInterface ?? wanAllowDirectInterface
         let requestedCrossSubnet = allowCrossSubnetLan ?? wanAllowCrossSubnetLan
+        let requestedLanOnly = lanOnly ?? wanLanOnly
         let directChanged = requestedDirect != wanAllowDirectInterface
         let crossSubnetChanged = requestedCrossSubnet != wanAllowCrossSubnetLan
+        let lanOnlyChanged = requestedLanOnly != wanLanOnly
         cfg.allow_direct_interface = requestedDirect
         cfg.allow_cross_subnet_lan = requestedCrossSubnet
+        cfg.lan_only = requestedLanOnly
         guard hostBridge.setWanConfig(cfg) else {
             statusLog = L10n.t("log.wan_save_failed")
             return false
@@ -1441,6 +1451,10 @@ final class AppState: ObservableObject {
         probeAllSavedDevicesNow()
         if directChanged {
             statusLog = L10n.t("log.direct_interface_saved")
+        } else if lanOnlyChanged {
+            statusLog = isHostRunning && !requestedLanOnly
+                ? L10n.t("log.wan_saved_restart")
+                : L10n.t("log.wan_saved")
         } else if crossSubnetChanged {
             statusLog = L10n.t("log.wan_saved")
         } else {

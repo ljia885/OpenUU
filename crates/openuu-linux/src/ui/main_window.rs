@@ -774,6 +774,12 @@ impl MainWindow {
         ));
         cross_subnet_chk.set_active(wan_snap.allow_cross_subnet_lan);
 
+        let lan_only_chk = gtk4::CheckButton::with_label(tr(
+            "仅局域网 / 内网模式（隔离外网，支持 mDNS 与内网/Tailscale 等私网 IP 直连）",
+            "LAN / Intranet-Only Mode (disable WAN, allow LAN mDNS & private/mesh-VPN IPs)",
+        ));
+        lan_only_chk.set_active(wan_snap.lan_only);
+
         let save_wan_btn = gtk4::Button::with_label(tr("保存网络配置", "Save WAN Config"));
         let wan_status = gtk4::Label::new(None);
         wan_status.set_xalign(0.0);
@@ -785,6 +791,7 @@ impl MainWindow {
             let re = relay_entry.clone();
             let fc = fallback_chk.clone();
             let csc = cross_subnet_chk.clone();
+            let loc = lan_only_chk.clone();
             let ws = wan_status.clone();
             let tok = wan_snap.relay_auth_token.clone();
             let allow_insecure = wan_snap.allow_insecure_tls;
@@ -798,6 +805,7 @@ impl MainWindow {
                     allow_insecure_tls: allow_insecure,
                     allow_direct_interface: allow_direct_iface,
                     allow_cross_subnet_lan: csc.is_active(),
+                    lan_only: loc.is_active(),
                 };
                 match core.set_wan_config(&model) {
                     Ok(()) => ws.set_text(tr("网络配置已保存并生效。", "WAN config saved.")),
@@ -810,6 +818,7 @@ impl MainWindow {
         wan_box.append(&relay_entry);
         wan_box.append(&fallback_chk);
         wan_box.append(&cross_subnet_chk);
+        wan_box.append(&lan_only_chk);
         wan_box.append(&save_wan_btn);
         wan_box.append(&wan_status);
         wan_frame.set_child(Some(&wan_box));

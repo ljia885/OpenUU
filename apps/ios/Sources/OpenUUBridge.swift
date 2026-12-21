@@ -169,6 +169,7 @@ struct WanConfigModel: Codable, Equatable, Sendable {
     var enable_public_fallback: Bool
     var allow_insecure_tls: Bool
     var allow_cross_subnet_lan: Bool?
+    var lan_only: Bool?
 
     static let `default` = WanConfigModel(
         coord_url: OpenUUConstants.defaultCoordURL,
@@ -176,7 +177,8 @@ struct WanConfigModel: Codable, Equatable, Sendable {
         relay_auth_token: "",
         enable_public_fallback: true,
         allow_insecure_tls: false,
-        allow_cross_subnet_lan: false
+        allow_cross_subnet_lan: false,
+        lan_only: false
     )
 }
 

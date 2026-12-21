@@ -632,6 +632,13 @@ public sealed class AppState : ObservableBase, IDisposable
         private set => SetField(ref _wanAllowCrossSubnetLan, value);
     }
 
+    private bool _wanLanOnly;
+    public bool WanLanOnly
+    {
+        get => _wanLanOnly;
+        private set => SetField(ref _wanLanOnly, value);
+    }
+
     private string? _selectedSessionId;
     public string? SelectedSessionId
     {
@@ -1170,7 +1177,8 @@ public sealed class AppState : ObservableBase, IDisposable
         EnablePublicFallback = WanEnablePublicFallback,
         AllowInsecureTls = WanAllowInsecureTls,
         AllowDirectInterface = WanAllowDirectInterface,
-        AllowCrossSubnetLan = WanAllowCrossSubnetLan
+        AllowCrossSubnetLan = WanAllowCrossSubnetLan,
+        LanOnly = WanLanOnly
     };
 
     public RemotePeerSession? GetSession(string deviceId)
@@ -1518,6 +1526,7 @@ public sealed class AppState : ObservableBase, IDisposable
         WanAllowInsecureTls = cfg.AllowInsecureTls;
         WanAllowDirectInterface = cfg.AllowDirectInterface;
         WanAllowCrossSubnetLan = cfg.AllowCrossSubnetLan;
+        WanLanOnly = cfg.LanOnly;
     }
 
     public void ProbeAllSavedDevicesNow()

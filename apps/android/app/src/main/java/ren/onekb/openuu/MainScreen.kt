@@ -1559,6 +1559,7 @@ private fun SettingsAndLogsSheet(
     var enablePublicFallback by remember(identity.wanConfig) { mutableStateOf(identity.wanConfig.enablePublicFallback) }
     var allowInsecureTls by remember(identity.wanConfig) { mutableStateOf(identity.wanConfig.allowInsecureTls) }
     var allowCrossSubnetLan by remember(identity.wanConfig) { mutableStateOf(identity.wanConfig.allowCrossSubnetLan) }
+    var lanOnly by remember(identity.wanConfig) { mutableStateOf(identity.wanConfig.lanOnly) }
     val invalidEndpoints = BuildConfig.OPENUU_PLAY && remember(coordUrl, relayUrl) {
         val config = WanConfig(coordUrl = coordUrl, relayUrl = relayUrl)
         config != config.forPlay()
@@ -2232,6 +2233,20 @@ private fun SettingsAndLogsSheet(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        Text(tr("settings.lan_only"), style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                        Text(tr("settings.lan_only_sub"), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    }
+                    Switch(
+                        checked = lanOnly,
+                        onCheckedChange = { lanOnly = it; savedFeedback = false }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(tr("settings.cross_subnet_lan"), style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
                         Text(tr("settings.cross_subnet_lan_sub"), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                     }
@@ -2268,7 +2283,8 @@ private fun SettingsAndLogsSheet(
                                 relayAuthToken = relayAuthToken.trim(),
                                 enablePublicFallback = enablePublicFallback,
                                 allowInsecureTls = !BuildConfig.OPENUU_PLAY && allowInsecureTls,
-                                allowCrossSubnetLan = allowCrossSubnetLan
+                                allowCrossSubnetLan = allowCrossSubnetLan,
+                                lanOnly = lanOnly
                             )
                         )
                         savedFeedback = true

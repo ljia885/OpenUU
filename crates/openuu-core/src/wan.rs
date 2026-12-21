@@ -366,6 +366,21 @@ pub fn is_lan_or_private_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Returns `true` for addresses allowed in LAN-only / intranet mode:
+/// physical LAN RFC 1918, loopback, link-local, IPv6 ULA (`fc00::/7`),
+/// and CGNAT/mesh-VPN overlays such as Tailscale (`100.64.0.0/10`).
+pub fn is_lan_only_allowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_lan_only_allowed_ip(IpAddr::V4(v4));
+            }
+            is_lan_or_private_ip(ip)
+        }
+        IpAddr::V4(_) => is_lan_or_private_ip(ip) || tail_ip(ip),
+    }
+}
+
 /// Returns local non-loopback private IPv4 addresses on this machine (used to check whether a
 /// remote ticket's RFC1918 LAN IP sits on the exact same `/24` subnet when mDNS is AP-isolated,
 /// and to bind Host LAN UDP sockets for direct WebRTC P2P).
@@ -2580,6 +2595,43 @@ mod tests {
             assert!(
                 !is_verified_physical_lan_peer(non_lan.parse().unwrap()),
                 "must reject non-physical-LAN IP: {non_lan}"
+            );
+        }
+    }
+
+    #[test]
+    fn lan_only_allowed_ip_includes_lan_and_mesh_vpn_and_rejects_public() {
+        for allowed in [
+            "127.0.0.1",
+            "192.168.1.10",
+            "10.0.0.5",
+            "172.16.32.8",
+            "169.254.1.2",
+            "100.64.0.1",
+            "100.100.100.100",
+            "100.127.255.254",
+            "::1",
+            "fe80::1",
+            "fd7a:115c:a1e0::1234",
+            "::ffff:192.168.1.2",
+            "::ffff:100.88.1.2",
+        ] {
+            assert!(
+                is_lan_only_allowed_ip(allowed.parse().unwrap()),
+                "expected LAN/intranet/mesh-VPN IP to be allowed: {allowed}"
+            );
+        }
+        for blocked in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.63.255.254",
+            "100.128.0.1",
+            "2606:4700:4700::1111",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(
+                !is_lan_only_allowed_ip(blocked.parse().unwrap()),
+                "expected public IP to be blocked in LAN-only mode: {blocked}"
             );
         }
     }

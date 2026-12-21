@@ -1914,25 +1914,46 @@ pub unsafe extern "C" fn openuu_set_wan_config_json(
     {
         cfg.relay_auth_token = crate::identity::default_relay_auth_token();
     }
-    let relay_changed = if let Ok(mut guard) = rt.identity.lock() {
+    let (relay_changed, prev_lan_only, new_lan_only) = if let Ok(mut guard) = rt.identity.lock() {
         if guard.wan_config == cfg {
             return 0;
         }
+        let prev_lan = guard.wan_config.lan_only;
+        let next_lan = cfg.lan_only;
         let changed = RelayBindKey::from_wan(&guard.wan_config) != RelayBindKey::from_wan(&cfg);
         if guard.set_wan_config(cfg).is_err() {
             return -4;
         }
-        changed
+        (changed, prev_lan, next_lan)
     } else {
         return -4;
     };
-    // Only reset the shared iroh endpoint when bind settings actually changed AND no host or
-    // active client session is currently using it (avoids evicting our own host from the relay).
-    if relay_changed {
+    if new_lan_only {
+        rt.stop_host_wan_signal_and_release_lease();
+        if let Ok(mut slot) = rt.host_ticket.lock() {
+            slot.clear();
+        }
+        if let Ok(mut st) = rt.coord_status.lock() {
+            *st = "仅局域网模式（已关闭外网寻址与中继）".to_string();
+        }
         let shared = Arc::clone(&rt.shared_iroh);
         rt.tokio_rt.spawn(async move {
             close_shared_iroh_if_idle(&shared).await;
         });
+    } else {
+        if prev_lan_only && rt.host_running.load(Ordering::SeqCst) {
+            if let Ok(mut st) = rt.coord_status.lock() {
+                *st = "已退出仅局域网模式，重启被控服务后恢复跨网连接".to_string();
+            }
+        }
+        // Only reset the shared iroh endpoint when bind settings actually changed AND no host or
+        // active client session is currently using it (avoids evicting our own host from the relay).
+        if relay_changed {
+            let shared = Arc::clone(&rt.shared_iroh);
+            rt.tokio_rt.spawn(async move {
+                close_shared_iroh_if_idle(&shared).await;
+            });
+        }
     }
     0
 }
@@ -2068,7 +2089,10 @@ unsafe fn openuu_probe_devices_online_inner(
                 String::new()
             };
 
-            if !coord_url.is_empty() && (!ep_id.is_empty() || !pin_proof.is_empty()) {
+            if !cur_id.wan_config.lan_only
+                && !coord_url.is_empty()
+                && (!ep_id.is_empty() || !pin_proof.is_empty())
+            {
                 wan_pending.push(BatchProbeQueryItem {
                     id: q.id,
                     endpoint_id: ep_id,
@@ -2265,6 +2289,15 @@ pub unsafe extern "C" fn openuu_start_host(
                 incoming.refuse();
                 break;
             }
+            let remote_ip = incoming.remote_address().ip();
+            let lan_only_active = identity_arc_lan
+                .lock()
+                .map(|id| id.wan_config.lan_only)
+                .unwrap_or(false);
+            if lan_only_active && !crate::wan::is_lan_only_allowed_ip(remote_ip) {
+                incoming.refuse();
+                continue;
+            }
             let Ok(permit) = Arc::clone(&lan_handshake_sem).try_acquire_owned() else {
                 incoming.refuse();
                 continue;
@@ -2349,7 +2382,14 @@ pub unsafe extern "C" fn openuu_start_host(
 
     // 2. Spawn WAN Iroh P2P/Relay Endpoint + HK Coordinator Heartbeat loop (only when bind_port > 0, i.e. real app/CLI host)
     rt.stop_host_wan_signal_and_release_lease();
-    if bind_port > 0 {
+    if id_snap.wan_config.lan_only {
+        if let Ok(mut slot) = rt.host_ticket.lock() {
+            slot.clear();
+        }
+        if let Ok(mut st) = rt.coord_status.lock() {
+            *st = "仅局域网模式（已关闭外网寻址与中继）".to_string();
+        }
+    } else if bind_port > 0 {
         let (stop_tx, mut stop_rx) = watch::channel(false);
         if let Ok(mut tx_guard) = rt.host_stop_tx.lock() {
             *tx_guard = Some(stop_tx);
@@ -2905,6 +2945,10 @@ unsafe fn openuu_connect_client_inner(
         };
         emit_step(&format!("正在向 {addr} 发起 QUIC 加密握手与身份验证..."));
         let cur_id = identity_arc.lock().unwrap().clone();
+        if cur_id.wan_config.lan_only && !crate::wan::is_lan_only_allowed_ip(addr.ip()) {
+            emit_step(&format!("connect failed: 仅局域网模式已开启，已拦截公网地址 {addr}"));
+            return;
+        }
         match connect_to_host_pinned(&cur_id, addr, &pin_owned, None).await {
             Ok((session, channels, ack, cert_fp, verified_pk)) => {
                 if !is_current() {
@@ -3326,7 +3370,11 @@ unsafe fn openuu_connect_smart_inner(
         // so cold-start STUN + socket binding overlaps with signaling (~0.5–1.5s faster).
         // ====================================================================
         let has_warm_ep = shared_iroh.has_live_endpoint();
-        if !tail_only && !has_warm_ep && shared_iroh.host_leases.load(Ordering::SeqCst) == 0 {
+        if !cur_id.wan_config.lan_only
+            && !tail_only
+            && !has_warm_ep
+            && shared_iroh.host_leases.load(Ordering::SeqCst) == 0
+        {
             let id_prewarm = Arc::clone(&identity_arc);
             let shared_prewarm = Arc::clone(&shared_iroh);
             tokio::spawn(async move {
@@ -3337,6 +3385,15 @@ unsafe fn openuu_connect_smart_inner(
         let mut resolved_ticket: Option<OpenUUTicket> = None;
         let mut target_ep_addr: Option<EndpointAddr> = None;
         let mut saved_code = norm_code.clone();
+
+        if cur_id.wan_config.lan_only
+            && (raw_target.starts_with(TICKET_PREFIX)
+                || norm_code.len() == 9
+                || PublicKey::from_str(&raw_target).is_ok())
+        {
+            emit_step("connect failed: 仅局域网模式下未在局域网内发现该设备，请确认双方在同一局域网或直接输入内网/组网 IP");
+            return;
+        }
 
         if raw_target.starts_with(TICKET_PREFIX) {
             emit_step("正在解析跨网连接串并提取候选路由...");
@@ -3464,6 +3521,46 @@ unsafe fn openuu_connect_smart_inner(
         } else if let Some(tp) = cur_id.find_trusted_by_code_or_id(&raw_target) {
             // Reconnecting to a saved TrustedPeer by `device_id` or `endpoint_id`
             saved_code = tp.device_code.clone();
+            if cur_id.wan_config.lan_only {
+                if !tp.last_ticket.is_empty() && !tp.last_ticket.starts_with(TICKET_PREFIX) {
+                    let (h, p) = split_host_and_port(&tp.last_ticket, fallback_port);
+                    if let Ok(sa) = resolve_host_socket_addr(&h, p).await {
+                        if crate::wan::is_lan_only_allowed_ip(sa.ip()) {
+                            emit_step(&format!("正在向 {sa} 发起 QUIC 加密握手与身份验证..."));
+                            let fp = Some(tp.cert_fingerprint.clone()).filter(|s| !s.is_empty());
+                            match connect_to_host_pinned(&cur_id, sa, &pin_owned, fp).await {
+                                Ok((session, channels, ack, _, _)) => {
+                                    if !is_current() {
+                                        session.close();
+                                        return;
+                                    }
+                                    let conn_msg = format!("connected to host: {}", ack.device_name);
+                                    attach_session_callbacks(
+                                        session,
+                                        channels,
+                                        active_session,
+                                        audio_cb,
+                                        on_control,
+                                        on_video,
+                                        on_status,
+                                        ctx,
+                                        &conn_msg,
+                                        "disconnected from host",
+                                        None,
+                                    );
+                                    return;
+                                }
+                                Err(e) => {
+                                    emit_step(&format!("connect failed: {e}"));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                emit_step("connect failed: 仅局域网模式下未在局域网内发现该设备，请直接输入内网/组网 IP");
+                return;
+            }
             emit_step(&format!("正在查询已信任设备 {} 的最新在线地址...", tp.device_name));
             if !cur_id.wan_config.coord_url.trim().is_empty() {
                 let resolve_res = if !pin_owned.trim().is_empty() && tp.device_code.len() == 9 {
@@ -3566,6 +3663,12 @@ unsafe fn openuu_connect_smart_inner(
             emit_step(&format!("正在解析目标地址 {host_part}:{port_part}..."));
             match resolve_host_socket_addr(&host_part, port_part).await {
                 Ok(addr) => {
+                    if cur_id.wan_config.lan_only && !crate::wan::is_lan_only_allowed_ip(addr.ip()) {
+                        emit_step(&format!(
+                            "connect failed: 仅局域网模式已开启，已拦截公网地址 {addr}"
+                        ));
+                        return;
+                    }
                     emit_step(&format!("正在向 {addr} 发起 QUIC 加密握手与身份验证..."));
                     let connect = async {
                         #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android", target_env = "ohos"))]
@@ -4617,6 +4720,14 @@ pub unsafe extern "C" fn openuu_diagnose_target(
                     );
                 }
             };
+
+            if cur_id.wan_config.lan_only {
+                emit_fail(
+                    predecoded_ticket.as_ref(),
+                    "仅局域网模式已开启，已跳过跨网连接诊断（请在同局域网下重测或直接输入内网/组网 IP）".to_string(),
+                );
+                return;
+            }
 
             if raw_target.starts_with(TICKET_PREFIX) {
                 match OpenUUTicket::decode(&raw_target) {
@@ -6032,6 +6143,32 @@ pub unsafe extern "C" fn openuu_check_update_channel(
             crate::updater::UpdateChannel::from_str_lossy(&CStr::from_ptr(channel).to_string_lossy())
         };
         let id = rt_ref.snapshot_identity();
+        if id.wan_config.lan_only {
+            let res = crate::updater::UpdateCheckResult {
+                ok: false,
+                has_update: false,
+                channel: chan.as_str().to_string(),
+                is_prerelease: chan != crate::updater::UpdateChannel::Stable,
+                current_version: cur_ver,
+                latest_version: String::new(),
+                tag_name: String::new(),
+                release_title: String::new(),
+                release_notes: String::new(),
+                published_at: String::new(),
+                html_url: String::new(),
+                asset_name: String::new(),
+                download_url: String::new(),
+                download_urls: Vec::new(),
+                asset_size_bytes: 0,
+                asset_sha256: String::new(),
+                error: "仅局域网模式已开启，已跳过在线更新检查".to_string(),
+            };
+            if let Ok(json) = serde_json::to_string(&res) {
+                let ctx = SendPtr::new(user_ctx);
+                emit_status(on_result, ctx, &json);
+            }
+            return 0;
+        }
         let coord_url = id.wan_config.coord_url.clone();
         let allow_insecure = id.wan_config.allow_insecure_tls;
         let ctx = SendPtr::new(user_ctx);
@@ -8860,6 +8997,116 @@ mod tests {
             drop(_host_lease);
             openuu_runtime_destroy(probe_rt);
             openuu_runtime_destroy(host_rt);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    #[test]
+    fn lan_only_mode_skips_wan_blocks_public_dial_and_skips_update_check() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "openuu-lan-only-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let cfg_dir = CString::new(tmp_dir.to_string_lossy().as_ref()).unwrap();
+        let name = CString::new("LANOnlyHost").unwrap();
+        let pin = CString::new("123456").unwrap();
+
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        extern "C" fn capture_status(ctx: *mut c_void, msg: *const c_char) {
+            unsafe {
+                let vec = &*(ctx as *const Mutex<Vec<String>>);
+                if let Ok(s) = CStr::from_ptr(msg).to_str() {
+                    vec.lock().unwrap().push(s.to_string());
+                }
+            }
+        }
+
+        unsafe {
+            let rt = openuu_runtime_create_with_dir(name.as_ptr(), cfg_dir.as_ptr());
+            assert!(!rt.is_null());
+
+            let lan_only_json = CString::new(r#"{"lan_only":true}"#).unwrap();
+            assert_eq!(openuu_set_wan_config_json(rt, lan_only_json.as_ptr()), 0);
+
+            // 1. Host starts local QUIC listener but must NOT spawn Iroh/WAN or publish a WAN ticket.
+            let mut pin_buf = [0 as c_char; 16];
+            let port = openuu_start_host(
+                rt,
+                0,
+                pin_buf.as_mut_ptr(),
+                pin_buf.len(),
+                None,
+                None,
+                Some(capture_status),
+                Arc::as_ptr(&events) as *mut c_void,
+            );
+            assert!(port > 0, "LAN-only host must bind local QUIC port");
+            assert!(
+                !(*rt).shared_iroh.has_live_endpoint(),
+                "LAN-only host must not initialize WAN iroh endpoint"
+            );
+            assert!(
+                (*rt).host_ticket.lock().unwrap().is_empty(),
+                "LAN-only host must not publish WAN ticket"
+            );
+
+            // 2. Direct public IP dial must be blocked immediately without WAN traffic.
+            events.lock().unwrap().clear();
+            let public_ip = CString::new("1.1.1.1").unwrap();
+            assert_eq!(
+                openuu_connect_smart(
+                    rt,
+                    public_ip.as_ptr(),
+                    39481,
+                    pin.as_ptr(),
+                    None,
+                    None,
+                    Some(capture_status),
+                    Arc::as_ptr(&events) as *mut c_void,
+                ),
+                0
+            );
+            for _ in 0..40 {
+                if events.lock().unwrap().iter().any(|e| e.contains("已拦截公网地址")) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(
+                events.lock().unwrap().iter().any(|e| e.contains("已拦截公网地址")),
+                "LAN-only mode must block dialing public IPs, got: {:?}",
+                events.lock().unwrap()
+            );
+
+            // 3. Update check must return immediately offline without hitting external servers.
+            events.lock().unwrap().clear();
+            let ver = CString::new("0.12.3").unwrap();
+            let plat = CString::new("macos").unwrap();
+            let arch = CString::new("arm64").unwrap();
+            assert_eq!(
+                openuu_check_update_channel(
+                    rt,
+                    ver.as_ptr(),
+                    plat.as_ptr(),
+                    arch.as_ptr(),
+                    std::ptr::null(),
+                    Some(capture_status),
+                    Arc::as_ptr(&events) as *mut c_void,
+                ),
+                0
+            );
+            let upd = events.lock().unwrap().join("\n");
+            assert!(
+                upd.contains("\"ok\":false") && upd.contains("仅局域网模式"),
+                "LAN-only update check must return offline result immediately, got: {upd}"
+            );
+
+            openuu_stop_host(rt);
+            openuu_runtime_destroy(rt);
             let _ = std::fs::remove_dir_all(&tmp_dir);
         }
     }

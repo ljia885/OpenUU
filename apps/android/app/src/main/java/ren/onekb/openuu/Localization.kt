@@ -793,6 +793,8 @@ object L10n {
         "settings.public_fallback_sub" to Entry("自建节点不可达时自动回退", "自建節點無法連線時自動回退", "Automatically fall back if self-hosted node is unreachable"),
         "settings.cross_subnet_lan" to Entry("允许跨子网私网直连探测", "允許跨子網私網直連探測", "Allow Cross-Subnet Private IP Direct Probing"),
         "settings.cross_subnet_lan_sub" to Entry("适用于企业多 VLAN 或路由器级 ZeroTier / EasyTier / WireGuard 异地组网", "適用於企業多 VLAN 或路由器級 ZeroTier / EasyTier / WireGuard 異地組網", "For enterprise multi-VLANs or router-level Site-to-Site VPNs"),
+        "settings.lan_only" to Entry("仅局域网 / 内网模式", "僅區域網路 / 內網模式", "LAN / Intranet-Only Mode"),
+        "settings.lan_only_sub" to Entry("完全关闭公网寻址与中继，仅允许局域网 mDNS 及内网/Tailscale 等私网 IP 直连", "完全關閉公網尋址與中繼，僅允許區域網路 mDNS 及內網/Tailscale 等私網 IP 直連", "Disable WAN servers; allow only LAN mDNS & private/mesh-VPN IPs"),
         "settings.insecure_tls" to Entry("允许自签名 HTTPS 证书", "允許自簽 HTTPS 憑證", "Allow Self-Signed HTTPS"),
         "settings.insecure_tls_sub" to Entry("仅用于内网自建节点测试", "僅用於內網自建節點測試", "For private self-hosted testing only"),
         "settings.saved_wan" to Entry("已保存 WAN 配置", "已儲存 WAN 設定", "WAN Config Saved"),

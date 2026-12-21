@@ -371,6 +371,7 @@ struct NetworkAndLogsView: View {
     // opt-in out of those requests until the user explicitly saves this page.
     @State private var directInterfaceDraft: Bool?
     @State private var crossSubnetLanDraft: Bool?
+    @State private var lanOnlyDraft: Bool?
 
     static let githubRepoURL = "https://github.com/onekb/OpenUU"
     static var selfHostAIPrompt: String {
@@ -430,6 +431,18 @@ struct NetworkAndLogsView: View {
                             .padding(.leading, 20)
                     }
                     VStack(alignment: .leading, spacing: 3) {
+                        Toggle(L10n.t("net.lan_only"), isOn: Binding(
+                            get: { lanOnlyDraft ?? state.wanLanOnly },
+                            set: { lanOnlyDraft = $0 }
+                        ))
+                        .toggleStyle(.checkbox)
+                        Text(L10n.t("net.lan_only_hint"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 20)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
                         Toggle(L10n.t("net.cross_subnet_lan"), isOn: Binding(
                             get: { crossSubnetLanDraft ?? state.wanAllowCrossSubnetLan },
                             set: { crossSubnetLanDraft = $0 }
@@ -453,19 +466,22 @@ struct NetworkAndLogsView: View {
                             state.wanRelayAuthToken = AppState.defaultRelayToken
                             state.wanEnablePublicFallback = true
                             state.wanAllowInsecureTLS = false
-                            if state.saveWanSettings() {
+                            if state.saveWanSettings(lanOnly: false) {
                                 directInterfaceDraft = nil
                                 crossSubnetLanDraft = nil
+                                lanOnlyDraft = nil
                             }
                         }
                         .controlSize(.small)
                         Button(L10n.t("net.save_btn")) {
                             if state.saveWanSettings(
                                 allowDirectInterface: directInterfaceDraft,
-                                allowCrossSubnetLan: crossSubnetLanDraft
+                                allowCrossSubnetLan: crossSubnetLanDraft,
+                                lanOnly: lanOnlyDraft
                             ) {
                                 directInterfaceDraft = nil
                                 crossSubnetLanDraft = nil
+                                lanOnlyDraft = nil
                             }
                         }
                         .buttonStyle(.borderedProminent)

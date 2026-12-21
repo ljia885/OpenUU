@@ -26,6 +26,7 @@ struct WanConfigModel: Codable, Equatable, Sendable {
     // Older core snapshots omit these opt-ins.
     var allow_direct_interface: Bool?
     var allow_cross_subnet_lan: Bool?
+    var lan_only: Bool?
 }
 
 struct TrustedPeerModel: Codable, Identifiable, Hashable, Sendable {

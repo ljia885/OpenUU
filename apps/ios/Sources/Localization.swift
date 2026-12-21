@@ -749,6 +749,7 @@ enum L10n {
         "settings.relay_token": Entry(zhHans: "中继鉴权 Token（可选）", zhHant: "中繼驗證 Token（選填）", en: "Relay Auth Token (optional)"),
         "settings.public_fallback": Entry(zhHans: "允许公共节点兜底 (Public Fallback)", zhHant: "允許公共節點備援 (Public Fallback)", en: "Allow Public Relay Fallback"),
         "settings.cross_subnet_lan": Entry(zhHans: "允许跨子网私网直连探测（多 VLAN / 异地组网）", zhHant: "允許跨子網私網直連探測（多 VLAN / 異地組網）", en: "Allow Cross-Subnet Private IP Direct Probing"),
+        "settings.lan_only": Entry(zhHans: "仅局域网 / 内网模式（隔离所有外网请求）", zhHant: "僅區域網路 / 內網模式（隔離所有外網請求）", en: "LAN / Intranet-Only Mode (Isolate WAN)"),
         "settings.insecure_tls": Entry(zhHans: "允许自签证书 TLS (局域网/测试)", zhHant: "允許自簽憑證 TLS (區域網路/測試)", en: "Allow Self-Signed TLS"),
         "settings.save_wan": Entry(zhHans: "保存 WAN 配置", zhHant: "儲存 WAN 設定", en: "Save WAN Config"),
         "settings.saved": Entry(zhHans: "已保存", zhHant: "已儲存", en: "Saved"),

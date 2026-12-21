@@ -1,16 +1,20 @@
 #include <ace/xcomponent/native_interface_xcomponent.h>
 #include <hilog/log.h>
 #include <multimedia/player_framework/native_avbuffer.h>
+#include <multimedia/player_framework/native_avcapability.h>
 #include <multimedia/player_framework/native_avcodec_audiocodec.h>
 #include <multimedia/player_framework/native_avcodec_base.h>
 #include <multimedia/player_framework/native_avcodec_videodecoder.h>
 #include <multimedia/player_framework/native_averrors.h>
 #include <multimedia/player_framework/native_avformat.h>
 #include <napi/native_api.h>
+#include <native_buffer/native_buffer.h>
 #include <native_window/external_window.h>
 #include <ohaudio/native_audiorenderer.h>
 #include <ohaudio/native_audiostream_base.h>
 #include <ohaudio/native_audiostreambuilder.h>
+#include <poll.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -146,7 +150,350 @@ napi_value GetObjProp(napi_env env, napi_value obj, const char *key) {
 }
 
 // ============================================================================
-// Per-Window Hardware Video Decoder (OH_VideoDecoder + OHNativeWindow Surface)
+// Annex-B H.264 / HEVC SPS Bitstream Parser
+// ============================================================================
+
+struct ParsedSpsInfo {
+    int32_t width = 0;
+    int32_t height = 0;
+    int32_t profile_idc = 0;
+    int32_t chroma_format_idc = 1;
+};
+
+class RbspBitReader {
+public:
+    RbspBitReader(const uint8_t *data, size_t len) : data_(data), total_bits_(len * 8) {}
+
+    bool HasBits(size_t n) const { return bit_pos_ + n <= total_bits_; }
+
+    uint32_t ReadBits(size_t n) {
+        if (n == 0 || !HasBits(n) || n > 32) {
+            overflow_ = true;
+            return 0;
+        }
+        uint32_t val = 0;
+        for (size_t i = 0; i < n; ++i) {
+            size_t byte_idx = bit_pos_ >> 3;
+            size_t bit_idx = 7 - (bit_pos_ & 7);
+            val = (val << 1) | ((data_[byte_idx] >> bit_idx) & 1U);
+            ++bit_pos_;
+        }
+        return val;
+    }
+
+    bool SkipBits(size_t n) {
+        if (!HasBits(n)) {
+            overflow_ = true;
+            return false;
+        }
+        bit_pos_ += n;
+        return true;
+    }
+
+    uint32_t ReadUe() {
+        size_t zeros = 0;
+        while (bit_pos_ < total_bits_) {
+            size_t byte_idx = bit_pos_ >> 3;
+            size_t bit_idx = 7 - (bit_pos_ & 7);
+            uint8_t bit = (data_[byte_idx] >> bit_idx) & 1U;
+            ++bit_pos_;
+            if (bit == 1U) {
+                if (zeros == 0) return 0;
+                if (zeros > 30) {
+                    overflow_ = true;
+                    return 0;
+                }
+                return ((1U << zeros) - 1U) + ReadBits(zeros);
+            }
+            ++zeros;
+        }
+        overflow_ = true;
+        return 0;
+    }
+
+    int32_t ReadSe() {
+        uint32_t v = ReadUe();
+        int32_t mag = static_cast<int32_t>((v + 1U) >> 1);
+        return (v & 1U) != 0 ? mag : -mag;
+    }
+
+    bool Overflow() const { return overflow_; }
+
+private:
+    const uint8_t *data_ = nullptr;
+    size_t total_bits_ = 0;
+    size_t bit_pos_ = 0;
+    bool overflow_ = false;
+};
+
+std::vector<uint8_t> ExtractRbsp(const uint8_t *nal_payload, size_t len, size_t max_bytes = 512) {
+    std::vector<uint8_t> rbsp;
+    const size_t cap = std::min(len, max_bytes);
+    rbsp.reserve(cap);
+    for (size_t i = 0; i < cap; ++i) {
+        if (i + 2 < cap && nal_payload[i] == 0 && nal_payload[i + 1] == 0 && nal_payload[i + 2] == 3) {
+            rbsp.push_back(0);
+            rbsp.push_back(0);
+            i += 2;
+        } else {
+            rbsp.push_back(nal_payload[i]);
+        }
+    }
+    return rbsp;
+}
+
+bool ParseH264SpsNal(const uint8_t *nal, size_t nal_len, ParsedSpsInfo *out) {
+    if (!nal || nal_len < 4 || !out) return false;
+    std::vector<uint8_t> rbsp = ExtractRbsp(nal + 1, nal_len - 1);
+    RbspBitReader br(rbsp.data(), rbsp.size());
+
+    int32_t profile_idc = static_cast<int32_t>(br.ReadBits(8));
+    br.ReadBits(8); // constraint flags
+    br.ReadBits(8); // level_idc
+    br.ReadUe();    // seq_parameter_set_id
+
+    int32_t chroma_format_idc = 1;
+    uint32_t separate_colour_plane_flag = 0;
+    if (profile_idc == 100 || profile_idc == 110 || profile_idc == 122 || profile_idc == 244 ||
+        profile_idc == 44 || profile_idc == 83 || profile_idc == 86 || profile_idc == 118 ||
+        profile_idc == 128 || profile_idc == 138 || profile_idc == 139 || profile_idc == 134 ||
+        profile_idc == 135) {
+        chroma_format_idc = static_cast<int32_t>(br.ReadUe());
+        if (chroma_format_idc == 3) {
+            separate_colour_plane_flag = br.ReadBits(1);
+        }
+        br.ReadUe(); // bit_depth_luma_minus8
+        br.ReadUe(); // bit_depth_chroma_minus8
+        br.ReadBits(1); // qpprime_y_zero_transform_bypass_flag
+        if (br.ReadBits(1) != 0) { // seq_scaling_matrix_present_flag
+            const int list_cnt = (chroma_format_idc != 3) ? 8 : 12;
+            for (int i = 0; i < list_cnt && !br.Overflow(); ++i) {
+                if (br.ReadBits(1) != 0) {
+                    const int sz = (i < 6) ? 16 : 64;
+                    int last_scale = 8;
+                    int next_scale = 8;
+                    for (int j = 0; j < sz && !br.Overflow(); ++j) {
+                        if (next_scale != 0) {
+                            int delta = br.ReadSe();
+                            next_scale = (last_scale + delta + 256) % 256;
+                        }
+                        last_scale = (next_scale == 0) ? last_scale : next_scale;
+                    }
+                }
+            }
+        }
+    }
+
+    br.ReadUe(); // log2_max_frame_num_minus4
+    uint32_t poc_type = br.ReadUe();
+    if (poc_type == 0) {
+        br.ReadUe();
+    } else if (poc_type == 1) {
+        br.ReadBits(1);
+        br.ReadSe();
+        br.ReadSe();
+        uint32_t n = br.ReadUe();
+        for (uint32_t i = 0; i < n && i < 256 && !br.Overflow(); ++i) {
+            br.ReadSe();
+        }
+    }
+
+    br.ReadUe();    // max_num_ref_frames
+    br.ReadBits(1); // gaps_in_frame_num_value_allowed_flag
+
+    uint32_t pic_w_mbs = br.ReadUe() + 1U;
+    uint32_t pic_h_units = br.ReadUe() + 1U;
+    uint32_t frame_mbs_only = br.ReadBits(1);
+    if (frame_mbs_only == 0) {
+        br.ReadBits(1);
+    }
+    br.ReadBits(1); // direct_8x8_inference_flag
+
+    uint32_t crop_l = 0, crop_r = 0, crop_t = 0, crop_b = 0;
+    if (br.ReadBits(1) != 0) {
+        crop_l = br.ReadUe();
+        crop_r = br.ReadUe();
+        crop_t = br.ReadUe();
+        crop_b = br.ReadUe();
+    }
+    if (br.Overflow()) return false;
+
+    int32_t sub_w = 1;
+    int32_t sub_h = 1;
+    if (chroma_format_idc == 1) {
+        sub_w = 2;
+        sub_h = 2;
+    } else if (chroma_format_idc == 2) {
+        sub_w = 2;
+        sub_h = 1;
+    } else if (chroma_format_idc == 3 && separate_colour_plane_flag == 0) {
+        sub_w = 1;
+        sub_h = 1;
+    }
+    const int32_t mbs_mult = static_cast<int32_t>(2U - frame_mbs_only);
+    const int32_t raw_w = static_cast<int32_t>(pic_w_mbs) * 16;
+    const int32_t raw_h = static_cast<int32_t>(pic_h_units) * 16 * mbs_mult;
+    const int32_t w = raw_w - static_cast<int32_t>(crop_l + crop_r) * sub_w;
+    const int32_t h = raw_h - static_cast<int32_t>(crop_t + crop_b) * (sub_h * mbs_mult);
+    if (w < 16 || w > 8192 || h < 16 || h > 8192) {
+        return false;
+    }
+
+    out->width = w;
+    out->height = h;
+    out->profile_idc = profile_idc;
+    out->chroma_format_idc = chroma_format_idc;
+    return true;
+}
+
+bool ParseHevcSpsNal(const uint8_t *nal, size_t nal_len, ParsedSpsInfo *out) {
+    if (!nal || nal_len < 6 || !out) return false;
+    std::vector<uint8_t> rbsp = ExtractRbsp(nal + 2, nal_len - 2);
+    RbspBitReader br(rbsp.data(), rbsp.size());
+
+    br.ReadBits(4); // sps_video_parameter_set_id
+    uint32_t max_sub_layers_minus1 = br.ReadBits(3);
+    br.ReadBits(1); // sps_temporal_id_nesting_flag
+
+    // profile_tier_level(1, max_sub_layers_minus1)
+    br.ReadBits(2);
+    br.ReadBits(1);
+    int32_t profile_idc = static_cast<int32_t>(br.ReadBits(5));
+    br.SkipBits(32 + 48 + 8); // compatibility + constraint + general_level_idc
+    uint8_t sub_prof[8] = {};
+    uint8_t sub_lvl[8] = {};
+    for (uint32_t i = 0; i < max_sub_layers_minus1 && i < 8; ++i) {
+        sub_prof[i] = static_cast<uint8_t>(br.ReadBits(1));
+        sub_lvl[i] = static_cast<uint8_t>(br.ReadBits(1));
+    }
+    if (max_sub_layers_minus1 > 0) {
+        for (uint32_t i = max_sub_layers_minus1; i < 8; ++i) {
+            br.ReadBits(2);
+        }
+    }
+    for (uint32_t i = 0; i < max_sub_layers_minus1 && i < 8; ++i) {
+        if (sub_prof[i]) br.SkipBits(88);
+        if (sub_lvl[i]) br.SkipBits(8);
+    }
+
+    br.ReadUe(); // sps_seq_parameter_set_id
+    int32_t chroma_format_idc = static_cast<int32_t>(br.ReadUe());
+    if (chroma_format_idc == 3) {
+        br.ReadBits(1);
+    }
+    int32_t w = static_cast<int32_t>(br.ReadUe());
+    int32_t h = static_cast<int32_t>(br.ReadUe());
+    if (br.ReadBits(1) != 0) {
+        uint32_t cl = br.ReadUe();
+        uint32_t cr = br.ReadUe();
+        uint32_t ct = br.ReadUe();
+        uint32_t cb = br.ReadUe();
+        int32_t sub_w = (chroma_format_idc == 1 || chroma_format_idc == 2) ? 2 : 1;
+        int32_t sub_h = (chroma_format_idc == 1) ? 2 : 1;
+        w -= static_cast<int32_t>(cl + cr) * sub_w;
+        h -= static_cast<int32_t>(ct + cb) * sub_h;
+    }
+    if (br.Overflow() || w < 16 || w > 8192 || h < 16 || h > 8192) {
+        return false;
+    }
+
+    out->width = w;
+    out->height = h;
+    out->profile_idc = profile_idc;
+    out->chroma_format_idc = chroma_format_idc;
+    return true;
+}
+
+bool TryParseAnnexBSps(uint8_t codec, const uint8_t *data, size_t len, ParsedSpsInfo *out) {
+    if (!data || len < 5 || !out) return false;
+    size_t i = 0;
+    while (i + 4 < len) {
+        size_t sc_len = 0;
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+            sc_len = 3;
+        } else if (i + 4 < len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) {
+            sc_len = 4;
+        } else {
+            ++i;
+            continue;
+        }
+        const size_t nal_start = i + sc_len;
+        if (nal_start >= len) break;
+
+        size_t next = nal_start + 1;
+        while (next + 3 < len) {
+            if (data[next] == 0 && data[next + 1] == 0 &&
+                (data[next + 2] == 1 || (next + 3 < len && data[next + 2] == 0 && data[next + 3] == 1))) {
+                break;
+            }
+            ++next;
+        }
+        const size_t nal_end = (next + 3 < len) ? next : len;
+        const size_t nal_len = nal_end - nal_start;
+
+        if (codec == VIDEO_CODEC_HEVC) {
+            const uint8_t nal_type = (data[nal_start] >> 1) & 0x3F;
+            if (nal_type == 33 && ParseHevcSpsNal(data + nal_start, nal_len, out)) {
+                return true;
+            }
+        } else {
+            const uint8_t nal_type = data[nal_start] & 0x1F;
+            if (nal_type == 7 && ParseH264SpsNal(data + nal_start, nal_len, out)) {
+                return true;
+            }
+        }
+        i = nal_end;
+    }
+    return false;
+}
+
+inline uint8_t ClampU8(int32_t v) {
+    return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+void ConvertYuv420ToRgba(const uint8_t *y_plane, int32_t y_stride,
+                         const uint8_t *uv_plane, int32_t uv_stride,
+                         const uint8_t *v_plane_separate, int32_t v_stride,
+                         bool is_nv21, int32_t width, int32_t height,
+                         uint8_t *dst_rgba, int32_t dst_stride_bytes) {
+    for (int32_t y = 0; y < height; ++y) {
+        const uint8_t *y_row = y_plane + y * y_stride;
+        uint8_t *dst_row = dst_rgba + y * dst_stride_bytes;
+        const int32_t uv_y = y >> 1;
+        if (v_plane_separate != nullptr) {
+            const uint8_t *u_row = uv_plane + uv_y * uv_stride;
+            const uint8_t *v_row = v_plane_separate + uv_y * v_stride;
+            for (int32_t x = 0; x < width; ++x) {
+                int32_t c = static_cast<int32_t>(y_row[x]) - 16;
+                if (c < 0) c = 0;
+                int32_t d = static_cast<int32_t>(u_row[x >> 1]) - 128;
+                int32_t e = static_cast<int32_t>(v_row[x >> 1]) - 128;
+                const int32_t y298 = 298 * c;
+                dst_row[x * 4 + 0] = ClampU8((y298 + 409 * e + 128) >> 8);
+                dst_row[x * 4 + 1] = ClampU8((y298 - 100 * d - 208 * e + 128) >> 8);
+                dst_row[x * 4 + 2] = ClampU8((y298 + 516 * d + 128) >> 8);
+                dst_row[x * 4 + 3] = 255;
+            }
+        } else {
+            const uint8_t *uv_row = uv_plane + uv_y * uv_stride;
+            for (int32_t x = 0; x < width; ++x) {
+                int32_t c = static_cast<int32_t>(y_row[x]) - 16;
+                if (c < 0) c = 0;
+                const int32_t uv_idx = (x & ~1);
+                const int32_t d = static_cast<int32_t>(uv_row[is_nv21 ? (uv_idx + 1) : uv_idx]) - 128;
+                const int32_t e = static_cast<int32_t>(uv_row[is_nv21 ? uv_idx : (uv_idx + 1)]) - 128;
+                const int32_t y298 = 298 * c;
+                dst_row[x * 4 + 0] = ClampU8((y298 + 409 * e + 128) >> 8);
+                dst_row[x * 4 + 1] = ClampU8((y298 - 100 * d - 208 * e + 128) >> 8);
+                dst_row[x * 4 + 2] = ClampU8((y298 + 516 * d + 128) >> 8);
+                dst_row[x * 4 + 3] = 255;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Per-Window Video Decoder (OH_VideoDecoder Zero-Copy Surface + Buffer Fallback)
 // ============================================================================
 
 struct EncodedVideoUnit {
@@ -195,23 +542,29 @@ public:
             return false;
         }
 
-        surface_ = win;
+        {
+            std::lock_guard<std::mutex> bl(blit_mu_);
+            surface_ = win;
+            blit_surface_configured_ = false;
+            blit_geom_w_ = 0;
+            blit_geom_h_ = 0;
+        }
         surface_id_str_ = surface_id_str;
         decoded_frames_.store(0, std::memory_order_relaxed);
+        OLOGI("Attached surfaceId=%{public}s to window=%{public}u (cached_kf=%{public}d sps=%{public}dx%{public}d)",
+              surface_id_str.c_str(), window_id_, has_cached_keyframe_ ? 1 : 0, stream_enc_w_, stream_enc_h_);
 
-        if (active_codec_ != 0 && last_reported_w_ > 0 && last_reported_h_ > 0) {
-            StartCodecLocked(active_codec_, last_reported_w_, last_reported_h_);
+        // Start immediately only if we already have cached SPS/keyframe so initial configure dimensions are exact
+        if (active_codec_ != 0 && (has_cached_keyframe_ || has_cached_config_)) {
+            const int32_t init_w = ResolveTargetEncW();
+            const int32_t init_h = ResolveTargetEncH();
+            if (init_w > 0 && init_h > 0) {
+                StartCodecLocked(active_codec_, init_w, init_h);
+            }
         }
 
-        // Request an immediate fresh keyframe from Host whenever a window surface binds
-        OpenUURuntime *rt = nullptr;
-        {
-            std::lock_guard<std::mutex> rl(g_rt_mu);
-            rt = g_rt;
-        }
-        if (rt) {
-            openuu_request_keyframe(rt, window_id_);
-        }
+        // Request an immediate fresh keyframe burst from Host whenever a window surface binds
+        RequestHostKeyframe();
         return true;
     }
 
@@ -233,6 +586,12 @@ public:
         received_packets_.fetch_add(1, std::memory_order_relaxed);
         received_bytes_.fetch_add(len, std::memory_order_relaxed);
 
+        ParsedSpsInfo sps{};
+        bool got_sps = false;
+        if ((flags & (VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_CONFIG)) != 0 || stream_enc_w_ <= 0) {
+            got_sps = TryParseAnnexBSps(codec, data, len, &sps);
+        }
+
         EncodedVideoUnit unit;
         unit.codec = codec;
         unit.flags = flags;
@@ -242,72 +601,185 @@ public:
         unit.bytes.assign(data, data + len);
 
         bool meta_changed = false;
+        bool ask_kf_after_fallback = false;
         {
             std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mu_);
-            if ((flags & VIDEO_FLAG_CONFIG) != 0) {
+
+            if (want_buffer_mode_fallback_.exchange(false, std::memory_order_acq_rel) && !force_buffer_mode_) {
+                OLOGW("Switching window=%{public}u video decoder from surface-mode to software buffer-mode RGBA blit",
+                      window_id_);
+                force_buffer_mode_ = true;
+                StopCodecLocked();
+                ask_kf_after_fallback = true;
+            }
+
+            if (got_sps) {
+                if (sps.chroma_format_idc == 3 || sps.profile_idc == 244) {
+                    if (!force_buffer_mode_) {
+                        OLOGW("4:4:4 stream detected (profile=%{public}d chroma=%{public}d) on window=%{public}u; forcing software buffer-mode",
+                              sps.profile_idc, sps.chroma_format_idc, window_id_);
+                        force_buffer_mode_ = true;
+                        StopCodecLocked();
+                    }
+                }
+                if (sps.width != stream_enc_w_ || sps.height != stream_enc_h_) {
+                    OLOGI("SPS dimensions window=%{public}u codec=%{public}u profile=%{public}d chroma=%{public}d enc=%{public}dx%{public}d reported=%{public}ux%{public}u",
+                          window_id_, static_cast<unsigned>(codec), sps.profile_idc, sps.chroma_format_idc,
+                          sps.width, sps.height, static_cast<unsigned>(width), static_cast<unsigned>(height));
+                    stream_enc_w_ = sps.width;
+                    stream_enc_h_ = sps.height;
+                    if (decoder_ != nullptr && (sps.width != configured_w_ || sps.height != configured_h_)) {
+                        // Cleanly recreate codec at exact new SPS resolution instead of risking mid-stream BufferQueue deadlock
+                        StopCodecLocked();
+                    }
+                }
+            }
+
+            const bool is_cfg = (flags & VIDEO_FLAG_CONFIG) != 0;
+            const bool is_kf = (flags & VIDEO_FLAG_KEYFRAME) != 0;
+            if (is_cfg) {
                 cached_config_ = unit;
                 has_cached_config_ = true;
-            } else if ((flags & VIDEO_FLAG_KEYFRAME) != 0) {
+            } else if (is_kf) {
                 cached_keyframe_ = unit;
                 has_cached_keyframe_ = true;
             }
 
-            if (width > 0 && height > 0 && (width != last_reported_w_ || height != last_reported_h_ || codec != active_codec_)) {
+            if (width > 0 && height > 0 &&
+                (width != last_reported_w_ || height != last_reported_h_ || codec != active_codec_)) {
                 meta_changed = true;
             }
 
             if (codec != active_codec_ && active_codec_ != 0) {
                 StopCodecLocked();
-                has_cached_keyframe_ = ((flags & VIDEO_FLAG_KEYFRAME) != 0);
+                stream_enc_w_ = got_sps ? sps.width : 0;
+                stream_enc_h_ = got_sps ? sps.height : 0;
+                has_cached_config_ = is_cfg;
+                has_cached_keyframe_ = is_kf;
             }
             active_codec_ = codec;
             if (width > 0) last_reported_w_ = width;
             if (height > 0) last_reported_h_ = height;
 
-            if (surface_ != nullptr && decoder_ == nullptr && last_reported_w_ > 0 && last_reported_h_ > 0) {
-                StartCodecLocked(active_codec_, last_reported_w_, last_reported_h_);
+            bool seeded_current_unit = false;
+            if (surface_ != nullptr && decoder_ == nullptr && (has_cached_keyframe_ || has_cached_config_)) {
+                const int32_t init_w = ResolveTargetEncW();
+                const int32_t init_h = ResolveTargetEncH();
+                if (init_w > 0 && init_h > 0) {
+                    if (StartCodecLocked(active_codec_, init_w, init_h)) {
+                        // StartCodecLocked already queued cached_config_ and cached_keyframe_
+                        seeded_current_unit = (is_cfg || is_kf);
+                    }
+                }
             }
 
-            if (decoder_ != nullptr) {
+            if (decoder_ != nullptr && !seeded_current_unit) {
                 EnqueuePacketForFeeder(std::move(unit));
             }
         }
 
+        if (ask_kf_after_fallback) {
+            RequestHostKeyframe();
+        }
         if (meta_changed && width > 0 && height > 0) {
             EmitMetaEvent(codec, width, height);
         }
     }
 
     std::string StatsJson() const {
-        char buf[256];
+        char buf[320];
         const uint16_t rw = last_reported_w_;
         const uint16_t rh = last_reported_h_;
         std::snprintf(
             buf,
             sizeof(buf),
-            "{\"window_id\":%u,\"codec\":%u,\"logical_w\":%u,\"logical_h\":%u,\"rx_packets\":%llu,\"decoded_frames\":%llu,\"surface\":%s,\"decoder\":%s,\"err\":\"%s\"}",
+            "{\"window_id\":%u,\"codec\":%u,\"logical_w\":%u,\"logical_h\":%u,\"enc_w\":%d,\"enc_h\":%d,\"rx_packets\":%llu,\"decoded_frames\":%llu,\"surface\":%s,\"decoder\":%s,\"mode\":\"%s\",\"err\":\"%s\"}",
             window_id_,
             static_cast<unsigned>(active_codec_),
             static_cast<unsigned>(rw / 2),
             static_cast<unsigned>(rh / 2),
+            stream_enc_w_,
+            stream_enc_h_,
             static_cast<unsigned long long>(received_packets_.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(decoded_frames_.load(std::memory_order_relaxed)),
             surface_ != nullptr ? "true" : "false",
             decoder_ != nullptr ? "true" : "false",
+            buffer_mode_.load(std::memory_order_relaxed) ? "sw_buffer" : "surface",
             last_error_.c_str()
         );
         return std::string(buf);
     }
 
 private:
+    int32_t ResolveTargetEncW() const {
+        if (stream_enc_w_ > 0) {
+            return std::max<int32_t>(64, (stream_enc_w_ + 1) & ~1);
+        }
+        if (last_reported_w_ > 0) {
+            // Remember reported_w is 2x logical; default to 1x logical until SPS arrives
+            int32_t approx = std::max<int32_t>(128, static_cast<int32_t>(last_reported_w_ / 2));
+            return (approx + 1) & ~1;
+        }
+        return 0;
+    }
+
+    int32_t ResolveTargetEncH() const {
+        if (stream_enc_h_ > 0) {
+            return std::max<int32_t>(64, (stream_enc_h_ + 1) & ~1);
+        }
+        if (last_reported_h_ > 0) {
+            int32_t approx = std::max<int32_t>(128, static_cast<int32_t>(last_reported_h_ / 2));
+            return (approx + 1) & ~1;
+        }
+        return 0;
+    }
+
+    void RequestHostKeyframe() const {
+        OpenUURuntime *rt = nullptr;
+        {
+            std::lock_guard<std::mutex> rl(g_rt_mu);
+            rt = g_rt;
+        }
+        if (rt) {
+            openuu_request_keyframe(rt, window_id_);
+        }
+    }
+
     static void OnCodecError(OH_AVCodec * /*codec*/, int32_t errorCode, void *userData) {
         auto *self = static_cast<WindowVideoDecoder *>(userData);
         if (!self) return;
-        OLOGW("OH_VideoDecoder error=%{public}d on window=%{public}u", errorCode, self->window_id_);
+        OLOGW("OH_VideoDecoder error=%{public}d on window=%{public}u (bufferMode=%{public}d)",
+              errorCode, self->window_id_, self->buffer_mode_.load(std::memory_order_relaxed) ? 1 : 0);
         self->codec_fault_.store(true, std::memory_order_relaxed);
+        if (!self->buffer_mode_.load(std::memory_order_relaxed)) {
+            self->want_buffer_mode_fallback_.store(true, std::memory_order_release);
+        }
     }
 
-    static void OnStreamChanged(OH_AVCodec * /*codec*/, OH_AVFormat * /*format*/, void * /*userData*/) {}
+    static void OnStreamChanged(OH_AVCodec * /*codec*/, OH_AVFormat *format, void *userData) {
+        auto *self = static_cast<WindowVideoDecoder *>(userData);
+        if (!self || !format) return;
+
+        int32_t pic_w = 0, pic_h = 0, w = 0, h = 0, stride = 0, slice_h = 0, pix_fmt = 0;
+        OH_AVFormat_GetIntValue(format, OH_MD_KEY_VIDEO_PIC_WIDTH, &pic_w);
+        OH_AVFormat_GetIntValue(format, OH_MD_KEY_VIDEO_PIC_HEIGHT, &pic_h);
+        OH_AVFormat_GetIntValue(format, OH_MD_KEY_WIDTH, &w);
+        OH_AVFormat_GetIntValue(format, OH_MD_KEY_HEIGHT, &h);
+        OH_AVFormat_GetIntValue(format, OH_MD_KEY_VIDEO_STRIDE, &stride);
+        OH_AVFormat_GetIntValue(format, OH_MD_KEY_VIDEO_SLICE_HEIGHT, &slice_h);
+        OH_AVFormat_GetIntValue(format, OH_MD_KEY_PIXEL_FORMAT, &pix_fmt);
+
+        const int32_t eff_w = (pic_w > 0) ? pic_w : w;
+        const int32_t eff_h = (pic_h > 0) ? pic_h : h;
+        if (eff_w > 0) self->out_pic_w_.store(eff_w, std::memory_order_relaxed);
+        if (eff_h > 0) self->out_pic_h_.store(eff_h, std::memory_order_relaxed);
+        if (stride > 0) self->out_stride_.store(stride, std::memory_order_relaxed);
+        if (slice_h > 0) self->out_slice_h_.store(slice_h, std::memory_order_relaxed);
+        if (pix_fmt > 0) self->out_pix_fmt_.store(pix_fmt, std::memory_order_relaxed);
+
+        OLOGI("OnStreamChanged window=%{public}u pic=%{public}dx%{public}d stride=%{public}d sliceH=%{public}d fmt=%{public}d",
+              self->window_id_, eff_w, eff_h, stride, slice_h, pix_fmt);
+    }
 
     static void OnNeedInputBuffer(OH_AVCodec * /*codec*/, uint32_t index, OH_AVBuffer *buffer, void *userData) {
         auto *self = static_cast<WindowVideoDecoder *>(userData);
@@ -324,16 +796,163 @@ private:
         self->queue_cv_.notify_one();
     }
 
-    static void OnNewOutputBuffer(OH_AVCodec *codec, uint32_t index, OH_AVBuffer * /*buffer*/, void *userData) {
+    static void OnNewOutputBuffer(OH_AVCodec *codec, uint32_t index, OH_AVBuffer *buffer, void *userData) {
         auto *self = static_cast<WindowVideoDecoder *>(userData);
-        if (!self || !self->running_.load(std::memory_order_acquire) || !codec) {
+        if (!codec) return;
+        if (!self || !self->running_.load(std::memory_order_acquire)) {
+            OH_VideoDecoder_FreeOutputBuffer(codec, index);
             return;
         }
-        if (OH_VideoDecoder_RenderOutputBuffer(codec, index) == AV_ERR_OK) {
+
+        OH_AVCodecBufferAttr attr{};
+        if (buffer && OH_AVBuffer_GetBufferAttr(buffer, &attr) == AV_ERR_OK) {
+            if ((attr.flags & AVCODEC_BUFFER_FLAGS_EOS) != 0) {
+                OH_VideoDecoder_FreeOutputBuffer(codec, index);
+                return;
+            }
+        }
+
+        if (self->buffer_mode_.load(std::memory_order_acquire)) {
+            if (buffer && attr.size > 0) {
+                uint8_t *addr = OH_AVBuffer_GetAddr(buffer);
+                int32_t cap = OH_AVBuffer_GetCapacity(buffer);
+                if (addr && cap >= attr.offset + attr.size) {
+                    self->BlitSoftwareFrameToSurface(addr + attr.offset, attr.size);
+                }
+            }
+            OH_VideoDecoder_FreeOutputBuffer(codec, index);
+            return;
+        }
+
+        OH_AVErrCode r = OH_VideoDecoder_RenderOutputBuffer(codec, index);
+        if (r == AV_ERR_OK) {
+            self->session_decoded_frames_.fetch_add(1, std::memory_order_relaxed);
             uint64_t count = self->decoded_frames_.fetch_add(1, std::memory_order_relaxed) + 1;
             if (count == 1) {
+                OLOGI("First video frame rendered (surface-mode) window=%{public}u size=%{public}dx%{public}d",
+                      self->window_id_, self->configured_w_, self->configured_h_);
                 self->EmitMetaEvent(self->active_codec_, self->last_reported_w_, self->last_reported_h_);
             }
+        } else {
+            // CRITICAL: Always free unrendered output buffer so XComponent BufferQueue never leaks slots (40601000)!
+            OH_VideoDecoder_FreeOutputBuffer(codec, index);
+            uint32_t fails = self->surface_render_failures_.fetch_add(1, std::memory_order_relaxed) + 1;
+            OLOGW("OH_VideoDecoder_RenderOutputBuffer failed err=%{public}d fails=%{public}u window=%{public}u",
+                  r, fails, self->window_id_);
+            if (fails >= 3) {
+                self->want_buffer_mode_fallback_.store(true, std::memory_order_release);
+            }
+        }
+    }
+
+    void BlitSoftwareFrameToSurface(const uint8_t *src, int32_t src_len) {
+        if (!src || src_len <= 0) return;
+
+        const int32_t w = out_pic_w_.load(std::memory_order_relaxed);
+        const int32_t h = out_pic_h_.load(std::memory_order_relaxed);
+        if (w <= 0 || h <= 0) return;
+
+        const int32_t stride = std::max<int32_t>(w, out_stride_.load(std::memory_order_relaxed));
+        const int32_t slice_h = std::max<int32_t>(h, out_slice_h_.load(std::memory_order_relaxed));
+        const int32_t fmt = out_pix_fmt_.load(std::memory_order_relaxed);
+
+        std::lock_guard<std::mutex> bl(blit_mu_);
+        if (!surface_ || !running_.load(std::memory_order_relaxed)) {
+            return;
+        }
+
+        if (!blit_surface_configured_ || blit_geom_w_ != w || blit_geom_h_ != h) {
+            OH_NativeWindow_NativeWindowHandleOpt(surface_, SET_BUFFER_GEOMETRY, w, h);
+            OH_NativeWindow_NativeWindowHandleOpt(surface_, SET_FORMAT, NATIVEBUFFER_PIXEL_FMT_RGBA_8888);
+            const uint64_t usage = NATIVEBUFFER_USAGE_CPU_READ | NATIVEBUFFER_USAGE_CPU_WRITE | NATIVEBUFFER_USAGE_MEM_DMA;
+            OH_NativeWindow_NativeWindowHandleOpt(surface_, SET_USAGE, usage);
+            OH_NativeWindow_NativeWindowHandleOpt(surface_, SET_TIMEOUT, 0);
+            OH_NativeWindow_NativeWindowSetScalingModeV2(surface_, OH_SCALING_MODE_SCALE_TO_WINDOW_V2);
+            blit_surface_configured_ = true;
+            blit_geom_w_ = w;
+            blit_geom_h_ = h;
+        }
+
+        OHNativeWindowBuffer *nw_buf = nullptr;
+        int fence_fd = -1;
+        int32_t req_rc = OH_NativeWindow_NativeWindowRequestBuffer(surface_, &nw_buf, &fence_fd);
+        if (req_rc != 0 || nw_buf == nullptr) {
+            if (fence_fd >= 0) close(fence_fd);
+            return;
+        }
+        if (fence_fd >= 0) {
+            struct pollfd pfd{};
+            pfd.fd = fence_fd;
+            pfd.events = POLLIN;
+            (void)poll(&pfd, 1, 16);
+            close(fence_fd);
+            fence_fd = -1;
+        }
+
+        OH_NativeBuffer *nb = nullptr;
+        void *vir = nullptr;
+        if (OH_NativeBuffer_FromNativeWindowBuffer(nw_buf, &nb) != 0 || nb == nullptr ||
+            OH_NativeBuffer_Map(nb, &vir) != 0 || vir == nullptr) {
+            OH_NativeWindow_NativeWindowAbortBuffer(surface_, nw_buf);
+            return;
+        }
+
+        OH_NativeBuffer_Config cfg{};
+        OH_NativeBuffer_GetConfig(nb, &cfg);
+        const int32_t dst_stride = (cfg.stride > 0) ? cfg.stride : (w * 4);
+        const int32_t copy_w = std::min<int32_t>(w, cfg.width > 0 ? cfg.width : w);
+        const int32_t copy_h = std::min<int32_t>(h, cfg.height > 0 ? cfg.height : h);
+        uint8_t *dst = static_cast<uint8_t *>(vir);
+
+        bool converted = false;
+        if (fmt == AV_PIXEL_FORMAT_RGBA) {
+            const int32_t src_row_bytes = stride >= copy_w * 4 ? stride : copy_w * 4;
+            if (src_len >= src_row_bytes * (copy_h - 1) + copy_w * 4) {
+                for (int32_t y = 0; y < copy_h; ++y) {
+                    std::memcpy(dst + y * dst_stride, src + y * src_row_bytes, static_cast<size_t>(copy_w) * 4);
+                }
+                converted = true;
+            }
+        } else if (fmt == AV_PIXEL_FORMAT_YUVI420) {
+            const int32_t y_plane_sz = stride * slice_h;
+            const int32_t uv_stride = (stride + 1) / 2;
+            const int32_t uv_plane_sz = uv_stride * ((slice_h + 1) / 2);
+            if (src_len >= y_plane_sz + uv_plane_sz + uv_stride * ((copy_h + 1) / 2 - 1) + (copy_w + 1) / 2) {
+                const uint8_t *u_plane = src + y_plane_sz;
+                const uint8_t *v_plane = u_plane + uv_plane_sz;
+                ConvertYuv420ToRgba(src, stride, u_plane, uv_stride, v_plane, uv_stride,
+                                    false, copy_w, copy_h, dst, dst_stride);
+                converted = true;
+            }
+        } else {
+            // NV12 (default) or NV21
+            const int32_t y_plane_sz = stride * slice_h;
+            const bool is_nv21 = (fmt == AV_PIXEL_FORMAT_NV21);
+            if (src_len >= y_plane_sz + stride * ((copy_h + 1) / 2 - 1) + ((copy_w + 1) & ~1)) {
+                const uint8_t *uv_plane = src + y_plane_sz;
+                ConvertYuv420ToRgba(src, stride, uv_plane, stride, nullptr, 0,
+                                    is_nv21, copy_w, copy_h, dst, dst_stride);
+                converted = true;
+            }
+        }
+
+        OH_NativeBuffer_Unmap(nb);
+        if (!converted) {
+            OH_NativeWindow_NativeWindowAbortBuffer(surface_, nw_buf);
+            return;
+        }
+
+        Region reg{nullptr, 0};
+        if (OH_NativeWindow_NativeWindowFlushBuffer(surface_, nw_buf, -1, reg) == 0) {
+            session_decoded_frames_.fetch_add(1, std::memory_order_relaxed);
+            uint64_t count = decoded_frames_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (count == 1) {
+                OLOGI("First video frame rendered (software buffer-mode RGBA) window=%{public}u size=%{public}dx%{public}d",
+                      window_id_, copy_w, copy_h);
+                EmitMetaEvent(active_codec_, last_reported_w_, last_reported_h_);
+            }
+        } else {
+            OH_NativeWindow_NativeWindowAbortBuffer(surface_, nw_buf);
         }
     }
 
@@ -376,18 +995,67 @@ private:
         queue_cv_.notify_one();
 
         if (request_kf) {
-            OpenUURuntime *rt = nullptr;
-            {
-                std::lock_guard<std::mutex> rl(g_rt_mu);
-                rt = g_rt;
-            }
-            if (rt) {
-                openuu_request_keyframe(rt, window_id_);
-            }
+            RequestHostKeyframe();
         }
     }
 
-    bool StartCodecLocked(uint8_t codec, uint16_t rw, uint16_t rh) {
+    OH_AVCodec *CreateDecoderInstance(const char *mime, bool prefer_software, std::string *chosen_name) {
+        if (prefer_software) {
+            OH_AVCapability *sw_cap = OH_AVCodec_GetCapabilityByCategory(mime, false, SOFTWARE);
+            if (sw_cap != nullptr) {
+                const char *sw_name = OH_AVCapability_GetName(sw_cap);
+                if (sw_name != nullptr && sw_name[0] != '\0') {
+                    OH_AVCodec *dec = OH_VideoDecoder_CreateByName(sw_name);
+                    if (dec != nullptr) {
+                        if (chosen_name) *chosen_name = sw_name;
+                        return dec;
+                    }
+                }
+            }
+        }
+        OH_AVCodec *dec = OH_VideoDecoder_CreateByMime(mime);
+        if (dec != nullptr && chosen_name) {
+            *chosen_name = prefer_software ? "mime_fallback" : "mime_default";
+        }
+        return dec;
+    }
+
+    bool ConfigureDecoderWithFallback(OH_AVCodec *dec, int32_t init_w, int32_t init_h, bool use_buffer_mode,
+                                      int32_t *configured_pix_fmt) {
+        const int32_t candidates[3] = {
+            AV_PIXEL_FORMAT_NV12,
+            AV_PIXEL_FORMAT_YUVI420,
+            0
+        };
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const int32_t pfmt = candidates[attempt];
+            if (use_buffer_mode && pfmt == 0) {
+                break;
+            }
+            for (int low_lat = 1; low_lat >= 0; --low_lat) {
+                OH_AVFormat *fmt = OH_AVFormat_Create();
+                OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_WIDTH, init_w);
+                OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_HEIGHT, init_h);
+                if (pfmt != 0) {
+                    OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_PIXEL_FORMAT, pfmt);
+                }
+                if (low_lat == 1) {
+                    OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_VIDEO_ENABLE_LOW_LATENCY, 1);
+                }
+                OH_AVErrCode err = OH_VideoDecoder_Configure(dec, fmt);
+                OH_AVFormat_Destroy(fmt);
+                if (err == AV_ERR_OK) {
+                    if (configured_pix_fmt) {
+                        *configured_pix_fmt = (pfmt != 0) ? pfmt : AV_PIXEL_FORMAT_NV12;
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool StartCodecLocked(uint8_t codec, int32_t init_w_raw, int32_t init_h_raw) {
         if (!surface_) return false;
         StopCodecLocked();
 
@@ -395,99 +1063,118 @@ private:
                                ? OH_AVCODEC_MIMETYPE_VIDEO_HEVC
                                : OH_AVCODEC_MIMETYPE_VIDEO_AVC;
 
-        OH_AVCodec *dec = OH_VideoDecoder_CreateByMime(mime);
-        if (!dec) {
-            HandleCodecUnsupported(codec);
-            return false;
-        }
+        const int32_t init_w = std::max<int32_t>(64, (init_w_raw + 1) & ~1);
+        const int32_t init_h = std::max<int32_t>(64, (init_h_raw + 1) & ~1);
 
-        int32_t init_w = std::max<int32_t>(128, (static_cast<int32_t>(rw) + 1) & ~1);
-        int32_t init_h = std::max<int32_t>(128, (static_cast<int32_t>(rh) + 1) & ~1);
-
-        OH_AVFormat *fmt = OH_AVFormat_Create();
-        OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_WIDTH, init_w);
-        OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_HEIGHT, init_h);
-        OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_PIXEL_FORMAT, AV_PIXEL_FORMAT_NV12);
-
-        OH_AVErrCode err = OH_VideoDecoder_Configure(dec, fmt);
-        OH_AVFormat_Destroy(fmt);
-        if (err != AV_ERR_OK) {
-            // Retry without explicit pixel format so Surface-mode decoder selects its native format
-            OH_AVFormat *fmt2 = OH_AVFormat_Create();
-            OH_AVFormat_SetIntValue(fmt2, OH_MD_KEY_WIDTH, init_w);
-            OH_AVFormat_SetIntValue(fmt2, OH_MD_KEY_HEIGHT, init_h);
-            err = OH_VideoDecoder_Configure(dec, fmt2);
-            OH_AVFormat_Destroy(fmt2);
-        }
-        if (err != AV_ERR_OK) {
-            last_error_ = "configure_err_" + std::to_string(err);
-            OLOGE("OH_VideoDecoder_Configure failed err=%{public}d codec=%{public}u", err, codec);
-            OH_VideoDecoder_Destroy(dec);
-            HandleCodecUnsupported(codec);
-            return false;
-        }
-
-        err = OH_VideoDecoder_SetSurface(dec, surface_);
-        if (err != AV_ERR_OK) {
-            last_error_ = "setsurface_err_" + std::to_string(err);
-            OLOGE("OH_VideoDecoder_SetSurface failed err=%{public}d", err);
-            OH_VideoDecoder_Destroy(dec);
-            return false;
-        }
-
-        OH_AVCodecCallback cb{};
-        cb.onError = &WindowVideoDecoder::OnCodecError;
-        cb.onStreamChanged = &WindowVideoDecoder::OnStreamChanged;
-        cb.onNeedInputBuffer = &WindowVideoDecoder::OnNeedInputBuffer;
-        cb.onNewOutputBuffer = &WindowVideoDecoder::OnNewOutputBuffer;
-
-        err = OH_VideoDecoder_RegisterCallback(dec, cb, this);
-        if (err != AV_ERR_OK) {
-            OLOGE("OH_VideoDecoder_RegisterCallback failed err=%{public}d", err);
-            OH_VideoDecoder_Destroy(dec);
-            return false;
-        }
-
-        err = OH_VideoDecoder_Prepare(dec);
-        if (err != AV_ERR_OK) {
-            OLOGE("OH_VideoDecoder_Prepare failed err=%{public}d", err);
-            OH_VideoDecoder_Destroy(dec);
-            return false;
-        }
-
-        {
-            std::lock_guard<std::mutex> ql(queue_mu_);
-            free_inputs_.clear();
-            pending_packets_.clear();
-            if (has_cached_config_ && cached_config_.codec == codec) {
-                pending_packets_.push_back(cached_config_);
+        for (int mode_try = (force_buffer_mode_ ? 1 : 0); mode_try <= 1; ++mode_try) {
+            const bool try_buf_mode = (mode_try == 1);
+            std::string codec_name;
+            OH_AVCodec *dec = CreateDecoderInstance(mime, try_buf_mode, &codec_name);
+            if (!dec) {
+                if (try_buf_mode) {
+                    HandleCodecUnsupported(codec);
+                    return false;
+                }
+                continue;
             }
-            if (has_cached_keyframe_ && cached_keyframe_.codec == codec) {
-                pending_packets_.push_back(cached_keyframe_);
+
+            OH_AVCodecCallback cb{};
+            cb.onError = &WindowVideoDecoder::OnCodecError;
+            cb.onStreamChanged = &WindowVideoDecoder::OnStreamChanged;
+            cb.onNeedInputBuffer = &WindowVideoDecoder::OnNeedInputBuffer;
+            cb.onNewOutputBuffer = &WindowVideoDecoder::OnNewOutputBuffer;
+
+            OH_AVErrCode err = OH_VideoDecoder_RegisterCallback(dec, cb, this);
+            if (err != AV_ERR_OK) {
+                OLOGE("OH_VideoDecoder_RegisterCallback failed err=%{public}d", err);
+                OH_VideoDecoder_Destroy(dec);
+                continue;
             }
+
+            int32_t chosen_pfmt = AV_PIXEL_FORMAT_NV12;
+            if (!ConfigureDecoderWithFallback(dec, init_w, init_h, try_buf_mode, &chosen_pfmt)) {
+                last_error_ = "configure_failed";
+                OLOGW("OH_VideoDecoder_Configure failed window=%{public}u codec=%{public}u %{public}dx%{public}d bufMode=%{public}d",
+                      window_id_, static_cast<unsigned>(codec), init_w, init_h, try_buf_mode ? 1 : 0);
+                OH_VideoDecoder_Destroy(dec);
+                continue;
+            }
+
+            if (!try_buf_mode) {
+                // Pre-configure XComponent NativeWindow buffer geometry & scaling BEFORE binding decoder surface
+                // so initial RequestBuffer never sees 0x0 dimensions or mismatched window buffer size.
+                OH_NativeWindow_NativeWindowHandleOpt(surface_, SET_BUFFER_GEOMETRY, init_w, init_h);
+                OH_NativeWindow_NativeWindowSetScalingModeV2(surface_, OH_SCALING_MODE_SCALE_TO_WINDOW_V2);
+
+                err = OH_VideoDecoder_SetSurface(dec, surface_);
+                if (err != AV_ERR_OK) {
+                    last_error_ = "setsurface_err_" + std::to_string(err);
+                    OLOGW("OH_VideoDecoder_SetSurface failed err=%{public}d; falling back to buffer-mode", err);
+                    OH_VideoDecoder_Destroy(dec);
+                    continue;
+                }
+            } else {
+                std::lock_guard<std::mutex> bl(blit_mu_);
+                blit_surface_configured_ = false;
+            }
+
+            err = OH_VideoDecoder_Prepare(dec);
+            if (err != AV_ERR_OK) {
+                OLOGW("OH_VideoDecoder_Prepare failed err=%{public}d bufMode=%{public}d", err, try_buf_mode ? 1 : 0);
+                OH_VideoDecoder_Destroy(dec);
+                continue;
+            }
+
+            out_pic_w_.store(init_w, std::memory_order_relaxed);
+            out_pic_h_.store(init_h, std::memory_order_relaxed);
+            out_stride_.store(init_w, std::memory_order_relaxed);
+            out_slice_h_.store(init_h, std::memory_order_relaxed);
+            out_pix_fmt_.store(chosen_pfmt, std::memory_order_relaxed);
+            configured_w_ = init_w;
+            configured_h_ = init_h;
+            buffer_mode_.store(try_buf_mode, std::memory_order_release);
+            surface_render_failures_.store(0, std::memory_order_relaxed);
+            session_decoded_frames_.store(0, std::memory_order_relaxed);
+
+            {
+                std::lock_guard<std::mutex> ql(queue_mu_);
+                free_inputs_.clear();
+                pending_packets_.clear();
+                if (has_cached_config_ && cached_config_.codec == codec) {
+                    pending_packets_.push_back(cached_config_);
+                }
+                if (has_cached_keyframe_ && cached_keyframe_.codec == codec) {
+                    pending_packets_.push_back(cached_keyframe_);
+                }
+            }
+
+            codec_fault_.store(false, std::memory_order_relaxed);
+            running_.store(true, std::memory_order_release);
+            decoder_ = dec;
+
+            err = OH_VideoDecoder_Start(dec);
+            if (err != AV_ERR_OK) {
+                OLOGW("OH_VideoDecoder_Start failed err=%{public}d bufMode=%{public}d", err, try_buf_mode ? 1 : 0);
+                running_.store(false, std::memory_order_release);
+                decoder_ = nullptr;
+                OH_VideoDecoder_Destroy(dec);
+                continue;
+            }
+
+            last_error_.clear();
+            OLOGI("Started OH_VideoDecoder window=%{public}u name=%{public}s mode=%{public}s size=%{public}dx%{public}d",
+                  window_id_, codec_name.c_str(), try_buf_mode ? "sw_buffer" : "surface", init_w, init_h);
+            feeder_thread_ = std::thread(&WindowVideoDecoder::FeederLoop, this, dec);
+            return true;
         }
 
-        codec_fault_.store(false, std::memory_order_relaxed);
-        running_.store(true, std::memory_order_release);
-        decoder_ = dec;
-
-        err = OH_VideoDecoder_Start(dec);
-        if (err != AV_ERR_OK) {
-            OLOGE("OH_VideoDecoder_Start failed err=%{public}d", err);
-            running_.store(false, std::memory_order_release);
-            decoder_ = nullptr;
-            OH_VideoDecoder_Destroy(dec);
-            HandleCodecUnsupported(codec);
-            return false;
-        }
-
-        feeder_thread_ = std::thread(&WindowVideoDecoder::FeederLoop, this, dec);
-        return true;
+        HandleCodecUnsupported(codec);
+        return false;
     }
 
     void HandleCodecUnsupported(uint8_t codec) {
         if (codec == VIDEO_CODEC_HEVC) {
-            OLOGW("HEVC hardware decoder unavailable; requesting Host fallback to H.264");
+            OLOGW("HEVC decoder unavailable; requesting Host fallback to H.264");
             OpenUURuntime *rt = nullptr;
             {
                 std::lock_guard<std::mutex> rl(g_rt_mu);
@@ -502,6 +1189,7 @@ private:
     }
 
     void FeederLoop(OH_AVCodec *dec) {
+        uint64_t pushed_in_session = 0;
         while (running_.load(std::memory_order_acquire)) {
             EncodedVideoUnit pkt;
             InputBufferSlot slot;
@@ -521,14 +1209,7 @@ private:
             }
 
             if (codec_fault_.load(std::memory_order_relaxed)) {
-                OpenUURuntime *rt = nullptr;
-                {
-                    std::lock_guard<std::mutex> rl(g_rt_mu);
-                    rt = g_rt;
-                }
-                if (rt) {
-                    openuu_request_keyframe(rt, window_id_);
-                }
+                RequestHostKeyframe();
                 codec_fault_.store(false, std::memory_order_relaxed);
             }
 
@@ -536,6 +1217,11 @@ private:
             int32_t cap = OH_AVBuffer_GetCapacity(slot.buffer);
             if (!dst || cap <= 0 || static_cast<size_t>(cap) < pkt.bytes.size()) {
                 OLOGW("Input AVBuffer capacity %{public}d < packet %{public}zu", cap, pkt.bytes.size());
+                // Push an empty 0-byte buffer back so input buffer index is not stranded
+                OH_AVCodecBufferAttr empty_attr{};
+                if (OH_AVBuffer_SetBufferAttr(slot.buffer, &empty_attr) == AV_ERR_OK) {
+                    OH_VideoDecoder_PushInputBuffer(dec, slot.index);
+                }
                 continue;
             }
 
@@ -557,7 +1243,19 @@ private:
             if (OH_AVBuffer_SetBufferAttr(slot.buffer, &attr) == AV_ERR_OK) {
                 OH_AVErrCode push_err = OH_VideoDecoder_PushInputBuffer(dec, slot.index);
                 if (push_err != AV_ERR_OK) {
+                    OLOGW("OH_VideoDecoder_PushInputBuffer failed err=%{public}d window=%{public}u", push_err, window_id_);
                     codec_fault_.store(true, std::memory_order_relaxed);
+                } else {
+                    ++pushed_in_session;
+                    // If surface-mode pushed >= 14 AUs (e.g. cloud virtualized PC without working Surface VDEC)
+                    // and still produced 0 rendered frames, arm automatic software buffer-mode fallback.
+                    if (!buffer_mode_.load(std::memory_order_relaxed) &&
+                        pushed_in_session >= 14 &&
+                        session_decoded_frames_.load(std::memory_order_relaxed) == 0) {
+                        OLOGW("Surface-mode decoder produced 0 frames after %{public}llu packets on window=%{public}u; arming software buffer-mode fallback",
+                              static_cast<unsigned long long>(pushed_in_session), window_id_);
+                        want_buffer_mode_fallback_.store(true, std::memory_order_release);
+                    }
                 }
             }
         }
@@ -580,9 +1278,17 @@ private:
     }
 
     void ReleaseSurfaceLocked() {
-        if (surface_) {
-            OH_NativeWindow_DestroyNativeWindow(surface_);
+        OHNativeWindow *old_win = nullptr;
+        {
+            std::lock_guard<std::mutex> bl(blit_mu_);
+            old_win = surface_;
             surface_ = nullptr;
+            blit_surface_configured_ = false;
+            blit_geom_w_ = 0;
+            blit_geom_h_ = 0;
+        }
+        if (old_win) {
+            OH_NativeWindow_DestroyNativeWindow(old_win);
         }
         surface_id_str_.clear();
     }
@@ -599,7 +1305,11 @@ private:
 
     uint32_t window_id_ = 0;
     mutable std::mutex lifecycle_mu_;
+    std::mutex blit_mu_;
     OHNativeWindow *surface_ = nullptr;
+    bool blit_surface_configured_ = false;
+    int32_t blit_geom_w_ = 0;
+    int32_t blit_geom_h_ = 0;
     std::string surface_id_str_;
     std::string last_error_;
     OH_AVCodec *decoder_ = nullptr;
@@ -607,6 +1317,22 @@ private:
     uint8_t active_codec_ = 0;
     uint16_t last_reported_w_ = 0;
     uint16_t last_reported_h_ = 0;
+    int32_t stream_enc_w_ = 0;
+    int32_t stream_enc_h_ = 0;
+    int32_t configured_w_ = 0;
+    int32_t configured_h_ = 0;
+
+    bool force_buffer_mode_ = false;
+    std::atomic<bool> buffer_mode_{false};
+    std::atomic<bool> want_buffer_mode_fallback_{false};
+    std::atomic<uint32_t> surface_render_failures_{0};
+    std::atomic<uint64_t> session_decoded_frames_{0};
+
+    std::atomic<int32_t> out_pic_w_{0};
+    std::atomic<int32_t> out_pic_h_{0};
+    std::atomic<int32_t> out_stride_{0};
+    std::atomic<int32_t> out_slice_h_{0};
+    std::atomic<int32_t> out_pix_fmt_{AV_PIXEL_FORMAT_NV12};
 
     bool has_cached_config_ = false;
     EncodedVideoUnit cached_config_;
@@ -991,11 +1717,15 @@ AudioStreamEngine g_audio_engine;
 
 void OnRustControl(void * /*user_ctx*/, const char *event_json) {
     if (!event_json) return;
+    if (std::strstr(event_json, "\"list_apps_resp\"") != nullptr) {
+        OLOGI("OnRustControl: list_apps_resp received (%zu bytes)", std::strlen(event_json));
+    }
     EmitEvent("control", event_json);
 }
 
 void OnRustStatus(void * /*user_ctx*/, const char *status) {
     if (!status) return;
+    OLOGI("OnRustStatus: %{public}s", status);
     EmitEvent("status", status);
 }
 
@@ -1211,24 +1941,25 @@ napi_value NapiConnectSmart(napi_env env, napi_callback_info info) {
     }
     if (!rt) return MakeInt32(env, -1);
 
-    // Run blocking smart connect handshake on a detached worker so ArkUI main thread never stalls!
-    std::thread([rt, target, port, pin]() {
-        int32_t rc = openuu_connect_smart(
-            rt,
-            target.c_str(),
-            port,
-            pin.c_str(),
-            &OnRustControl,
-            &OnRustVideo,
-            &OnRustStatus,
-            nullptr
-        );
+    // openuu_connect_smart spawns the 5-layer async dial on tokio_rt and returns 0 immediately
+    // (or <0 on invalid args); actual completion arrives via OnRustStatus ("connected to host:" / "connect failed:").
+    int32_t rc = openuu_connect_smart(
+        rt,
+        target.c_str(),
+        port,
+        pin.c_str(),
+        &OnRustControl,
+        &OnRustVideo,
+        &OnRustStatus,
+        nullptr
+    );
+    if (rc != 0) {
         char buf[128];
         std::snprintf(buf, sizeof(buf), "{\"rc\":%d}", rc);
         EmitEvent("connect_result", buf);
-    }).detach();
+    }
 
-    return MakeInt32(env, 0);
+    return MakeInt32(env, rc);
 }
 
 napi_value NapiDisconnect(napi_env env, napi_callback_info /*info*/) {

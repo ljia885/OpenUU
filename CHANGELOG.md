@@ -4,6 +4,26 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 本文件记录 OpenUU 各版本的核心更新内容，并与 GitHub Releases 发布说明保持同步。自 `v0.7.15` 起，所有发布说明均同步提供**英文**与**简体中文**版本。
 
+## [v0.12.5-exp.1] - 2026-12-20 (Beta / Pre-release)
+
+### English
+
+- **LAN-only / intranet mode across all platforms.** Added a **LAN-only mode** option under Network & Logs / WAN Settings across `openuu-core`, macOS, Windows, Linux, iOS, Android, and HarmonyOS. When enabled, OpenUU skips public WAN signaling/relay registration and update checks, and restricts connections strictly to LAN, loopback, link-local, IPv6 ULA, and mesh-VPN (Tailscale `100.64.0.0/10`) addresses.
+- **Proportional client window scaling without resizing remote ([#58](https://github.com/onekb/OpenUU/issues/58)).** Hold `Cmd` (macOS) or `Ctrl` (Windows) while dragging a proxy window border to proportionally scale the local display size without modifying the remote application's logical window dimensions.
+- **macOS Developer ID signing & input injection fix ([#67](https://github.com/onekb/OpenUU/issues/67)).** Upgraded macOS release packaging to sign both Apple Silicon (`arm64`) and Intel (`x86_64`) DMGs with an organization `Developer ID Application` certificate and Hardened Runtime; stripped inherited `Fn`/`NumPad`/`Help` modifier flags from injected macOS keyboard events.
+- **Windows HDR/WCG display capture fix ([#69](https://github.com/onekb/OpenUU/issues/69)).** Detected HDR/WCG displays via `IDXGIOutput6` in `openuu_win_media.dll` and stopped falling back to cursor-only GDI capture.
+- **Linux smooth wheel scroll & H.264 encoder stability ([#70](https://github.com/onekb/OpenUU/issues/70)).** Sent Linux proxy window wheel scroll events as continuous pixel deltas; prioritized `x264enc` ahead of `openh264enc` with initial/keyframe warmup bursts and periodic low-bitrate P-skip keepalives so static screens never stall decoders.
+- **HarmonyOS native & UI upgrades + OpenUU Nano merged to `main`.** Synced HarmonyOS NAPI/session improvements and merged the experimental `experiments/openuu-nano` macOS single-window streamer into `main`.
+
+### 简体中文
+
+- **全平台新增「仅局域网 / 纯内网模式」。** 在 `openuu-core` 及 macOS、Windows、Linux、iOS、Android、HarmonyOS 的网络设置中新增「仅局域网模式」，开启后跳过公网信令/中继注册与在线更新检查，并将连接严格限制在局域网、本机回环、IPv6 ULA 与 Tailscale (`100.64.0.0/10`) 等内网地址范围内。
+- **支持按住 `Cmd` / `Ctrl` 拖拽等比缩放本地代理窗口而不改变远端窗口尺寸（[#58](https://github.com/onekb/OpenUU/issues/58)）。** 在 macOS 与 Windows 客户端中按住修饰键缩放代理窗口边缘时，仅按比例缩放本地画面大小，不再触发远端应用窗口重排。
+- **macOS 升级为组织 Developer ID 签名并修复注入按键修饰位残留（[#67](https://github.com/onekb/OpenUU/issues/67)）。** macOS Apple Silicon 与 Intel 双架构发布包现均使用组织 `Developer ID Application` 证书并启用 Hardened Runtime 签名；修复 macOS 远控按键注入时误继承 `Fn`/`NumPad`/`Help` 标志位的问题。
+- **修复 Windows HDR/WCG 显示器采集回退问题（[#69](https://github.com/onekb/OpenUU/issues/69)）。** 在 `openuu_win_media.dll` 中通过 `IDXGIOutput6` 识别 HDR/广色域显示器，避免错误回退到仅含鼠标指针的 GDI 采集。
+- **修复 Linux 滚轮连续滚动与 H.264 软件编码器稳定性（[#70](https://github.com/onekb/OpenUU/issues/70)）。** Linux 客户端代理窗口改用连续像素增量发送滚轮事件；编码器回退链优先使用 `x264enc`，并增加首帧/关键帧预热与静止画面低码率 P-skip 保活，避免静止屏幕导致解码器停滞。
+- **鸿蒙端原生能力升级与 OpenUU Nano 合入 `main`。** 同步 HarmonyOS 原生 NAPI 与会话层改进，并将实验性单窗推流工具 `experiments/openuu-nano` 合并至主分支。
+
 ## [v0.12.3] - 2026-12-16
 
 ### English

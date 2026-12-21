@@ -1195,6 +1195,16 @@ enum L10n {
             zhHant: "預設僅探測同 /24 網段內網位址。開啟後在設備碼建連競速時會並行探測對端其他 RFC1918 私網位址（需 TLS 憑證指紋匹配），適用於企業多 VLAN、大子網或路由器級 ZeroTier / EasyTier / WireGuard 異地組網。",
             en: "Probes only the same /24 subnet by default. Enable to race certificate-pinned QUIC probes to other RFC1918 private IPs during device-code connections (for enterprise multi-VLANs, large subnets, or router-level ZeroTier / EasyTier / WireGuard Site-to-Site VPNs)."
         ),
+        "net.lan_only": Entry(
+            zhHans: "仅局域网 / 内网模式（隔离所有外网请求）",
+            zhHant: "僅區域網路 / 內網模式（隔離所有外網請求）",
+            en: "LAN / Intranet-Only Mode (isolate all WAN requests)"
+        ),
+        "net.lan_only_hint": Entry(
+            zhHans: "开启后彻底关闭公网寻址、中继、STUN 与在线更新检查，仅允许局域网 mDNS 发现及内网 / Tailscale / ZeroTier / WireGuard 等私网 IP 直连。",
+            zhHant: "開啟後徹底關閉公網尋址、中繼、STUN 與線上更新檢查，僅允許區域網路 mDNS 發現及內網 / Tailscale / ZeroTier / WireGuard 等私網 IP 直連。",
+            en: "Completely disables WAN coordination, relays, STUN, and online update checks. Allows only LAN mDNS discovery and direct private/intranet/mesh-VPN IP connections (e.g. Tailscale, ZeroTier, WireGuard)."
+        ),
         "net.use_public_btn": Entry(zhHans: "使用公共服务域名", zhHant: "使用公共服務網域", en: "Use Public Servers"),
         "net.save_btn": Entry(zhHans: "保存网络配置", zhHant: "儲存網路設定", en: "Save Network Config"),
         "net.selfhost_desc": Entry(

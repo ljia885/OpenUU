@@ -119,6 +119,8 @@ pub struct WanConfigModel {
     pub allow_direct_interface: bool,
     #[serde(default)]
     pub allow_cross_subnet_lan: bool,
+    #[serde(default)]
+    pub lan_only: bool,
 }
 
 fn default_coord_url() -> String {
@@ -144,6 +146,7 @@ impl Default for WanConfigModel {
             allow_insecure_tls: false,
             allow_direct_interface: false,
             allow_cross_subnet_lan: false,
+            lan_only: false,
         }
     }
 }

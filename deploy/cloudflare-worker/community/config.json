@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "refresh_interval_sec": 1800,
-  "updated_at": "2026-12-14T02:36:00Z",
+  "updated_at": "2026-12-19T02:58:00Z",
   "locales": {
     "zh-Hans": {
       "group_chat": {
@@ -30,6 +30,17 @@
         "entry_title": "公告",
         "entry_image_path": "",
         "items": [
+          {
+            "id": "2026-12-19-relay-maintenance-zh",
+            "title": "【服务维护公告】公共中转服务器维护中（P2P 打洞直连不受影响）",
+            "summary": "因公共中转服务器流量配额已耗尽，现进入维护状态，公共中转服务暂停提供。P2P 打洞直连不受影响，如有中转需求请自行部署自建中转服务。",
+            "body": "### 关于公共中转服务器维护的公告\n\n因公共中转服务器流量配额已耗尽，现进入维护状态，期间公共中转转发服务暂停提供。相关说明如下：\n\n1. **不受影响的功能**：**P2P 打洞直连功能不受影响**，可正常建立连接并使用。\n2. **受影响的范围**：仅限依赖公共中转服务器转发的连接场景。\n3. **替代方案**：如有中转需求，请参考文档自行部署**自建中转服务**。\n\n公共中转服务恢复后将另行通知。",
+            "image_path": "",
+            "link_label": "查看自建节点文档",
+            "link_url": "https://github.com/onekb/OpenUU/blob/main/README.zh-CN.md#%E8%87%AA%E5%BB%BA%E7%A7%81%E6%9C%89%E8%8A%82%E7%82%B9",
+            "published_at": "2026-12-19T02:54:00Z",
+            "pinned": true
+          },
           {
             "id": "2026-12-14-official-channels-anti-fraud-zh",
             "title": "【重要声明】OpenUU 官方渠道与防骗提醒（从未上架 Apple App Store）",
@@ -105,6 +116,17 @@
         "entry_image_path": "",
         "items": [
           {
+            "id": "2026-12-19-relay-maintenance-zh-hant",
+            "title": "【服務維護公告】公共中轉伺服器維護中（P2P 打洞直連不受影響）",
+            "summary": "因公共中轉伺服器流量配額已耗盡，現進入維護狀態，公共中轉服務暫停提供。P2P 打洞直連不受影響，如有中轉需求請自行部署自建中轉服務。",
+            "body": "### 關於公共中轉伺服器維護的公告\n\n因公共中轉伺服器流量配額已耗盡，現進入維護狀態，期間公共中轉轉發服務暫停提供。相關說明如下：\n\n1. **不受影響的功能**：**P2P 打洞直連功能不受影響**，可正常建立連線並使用。\n2. **受影響的範圍**：僅限依賴公共中轉伺服器轉發的連線情境。\n3. **替代方案**：如有中轉需求，請參考文件自行部署**自建中轉服務**。\n\n公共中轉服務恢復後將另行通知。",
+            "image_path": "",
+            "link_label": "查看自建節點文件",
+            "link_url": "https://github.com/onekb/OpenUU/blob/main/README.zh-CN.md#%E8%87%AA%E5%BB%BA%E7%A7%81%E6%9C%89%E8%8A%82%E7%82%B9",
+            "published_at": "2026-12-19T02:54:00Z",
+            "pinned": true
+          },
+          {
             "id": "2026-12-14-official-channels-anti-fraud-zh-hant",
             "title": "【重要聲明】OpenUU 官方管道與防詐騙提醒（從未上架 Apple App Store）",
             "summary": "本專案從未在蘋果 App Store 上架過，唯一官網為 openuu.1kb.ren，聯絡僅支援 GitHub Issues，官方群組請透過桌面用戶端內「加入群組」取得，謹防受騙。",
@@ -167,6 +189,17 @@
         "entry_title": "Announcements",
         "entry_image_path": "",
         "items": [
+          {
+            "id": "2026-12-19-relay-maintenance-en",
+            "title": "[Service Maintenance Notice] Public Relay Under Maintenance (Direct P2P Unaffected)",
+            "summary": "The public relay server is under maintenance due to traffic quota exhaustion. Direct P2P (hole-punching) connections are not affected. Users requiring relay functionality may deploy a self-hosted relay.",
+            "body": "### Public Relay Server Maintenance Notice\n\nThe public relay server is currently under maintenance due to traffic quota exhaustion, and public relay forwarding is temporarily suspended. Details:\n\n1. **Unaffected**: **Direct P2P (hole-punching) connections are not affected** and continue to work normally.\n2. **Affected**: Connections that rely on the public relay server for traffic forwarding.\n3. **Alternative**: Users who require relay functionality may deploy a **self-hosted relay** by following the documentation.\n\nFurther notice will be posted once the public relay service is restored.",
+            "image_path": "",
+            "link_label": "View Self-Hosting Guide",
+            "link_url": "https://github.com/onekb/OpenUU#self-hosting",
+            "published_at": "2026-12-19T02:54:00Z",
+            "pinned": true
+          },
           {
             "id": "2026-12-14-official-channels-anti-fraud-en",
             "title": "[Important Notice] Official Channels & Anti-Fraud Warning (Never on Apple App Store)",

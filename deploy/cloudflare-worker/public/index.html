@@ -35,7 +35,7 @@
   <meta property="og:image" content="https://openuu.1kb.ren/assets/single-window-mode.webp" />
   <meta name="twitter:card" content="summary_large_image" />
 
-  <link rel="stylesheet" href="/styles.css?v=20261217-1" />
+  <link rel="stylesheet" href="/styles.css?v=20261217-3" />
   <style>
     .hm-verify{margin-top:18px;padding:11px 15px;border-radius:12px;border:1px solid var(--line);background:rgba(255,255,255,.78);display:flex;align-items:center;gap:9px;font-size:.79rem;line-height:1.58;color:var(--ink-secondary)}
     .hm-verify svg{flex-shrink:0;color:var(--accent-ink)}
@@ -54,9 +54,9 @@
   <a href="#official-notice" class="notice-strip" data-i18n-aria="notice.strip_aria" aria-label="官方渠道与防骗声明">
     <span class="notice-strip-inner">
       <svg class="notice-strip-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3Z"/><path d="M12 8v4"/><path d="M12 16h.01"/>
+        <path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3Z"/><path d="m9 12 2 2 4-4"/>
       </svg>
-      <span class="notice-strip-text" data-i18n-html="notice.strip">OpenUU <strong>从未上架苹果 App Store</strong>，商店内同名应用均非官方，谨防上当受骗</span>
+      <span class="notice-strip-text" data-i18n-html="notice.strip">OpenUU iPhone / iPad 官方版<strong>现已上架 App Store</strong>，认准开发者一字节，完全免费，谨防付费或仿冒应用</span>
       <span class="notice-strip-cta" data-i18n="notice.strip_cta">认准官方渠道 ›</span>
     </span>
   </a>
@@ -150,9 +150,9 @@
       <div class="container">
         <div class="hero-split">
         <div class="hero-copy">
-        <a href="#harmonyos" class="hero-announce">
+        <a href="#download" class="hero-announce">
           <i class="live-dot" aria-hidden="true"></i>
-          <span data-i18n="hero.announce">全新 · 鸿蒙 NEXT 原生控制端开启公测（PC / 平板 / 手机）›</span>
+          <span data-i18n="hero.announce">全新 · OpenUU iPhone / iPad 版正式上架 App Store，免费下载 ›</span>
         </a>
 
         <h1 data-i18n-html="hero.h1">把另一台电脑上的软件，<br />直接拉到眼前用。</h1>
@@ -1275,27 +1275,42 @@
           <div class="dl-box" data-os="ios">
             <div>
               <div class="dl-top">
-                <span class="dl-title" data-i18n="dl.ios_title">iPhone / iPad</span>
+                <span class="dl-title">
+                  <span data-i18n="dl.ios_title">iPhone / iPad</span>
+                  <em class="new-pill" data-i18n="plat.new">新</em>
+                </span>
                 <span class="rec-tag" hidden data-i18n="dl.rec">适合当前设备</span>
               </div>
               <p class="dl-desc" data-i18n="dl.ios_desc">
-                用 iPhone 或 iPad 远程控制你的 Mac、Windows 或 Linux 电脑。提供未签名安装包（.ipa），可用 AltStore / SideStore / Sideloadly 等工具自行安装。
+                用 iPhone 或 iPad 远程控制你的 Mac、Windows 或 Linux 电脑（iOS / iPadOS 17.0+）。官方控制端已在 App Store 免费上架；另提供未签名安装包（.ipa），供中国大陆 Apple ID 用户或通过 AltStore / SideStore / Sideloadly 自行安装。
               </p>
-              <a href="#official-notice" class="dl-warn-note">
+              <a href="#official-notice" class="dl-warn-note dl-verify-note">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3Z"/><path d="M12 8v4"/><path d="M12 16h.01"/>
+                  <path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3Z"/><path d="m9 12 2 2 4-4"/>
                 </svg>
-                <span data-i18n-html="dl.ios_warn">OpenUU <strong>从未上架过 App Store</strong>，商店里的任何同名应用都是仿冒，请勿下载或付费。</span>
+                <span data-i18n-html="dl.ios_warn">认准开发者 <strong>一字节</strong> · App ID 6847919012。官方版完全免费，任何收费或其他开发者发布的同名应用均为仿冒。</span>
               </a>
             </div>
-            <a
-              data-dl-link="ios"
-              href="https://github.com/onekb/OpenUU/releases/download/v0.12.3/OpenUU-v0.12.3-iOS-unsigned.ipa"
-              class="btn btn-secondary"
-              data-i18n="dl.ios_btn"
-            >
-              下载安装包 (.ipa)
-            </a>
+            <div class="dl-actions-col">
+              <a
+                data-dl-link="ios"
+                href="https://apps.apple.com/us/app/openuu/id6847919012"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn btn-secondary"
+                data-i18n="dl.ios_btn"
+              >
+                前往 App Store 获取 ↗
+              </a>
+              <a
+                data-dl-link="ios-ipa"
+                href="https://github.com/onekb/OpenUU/releases/download/v0.12.3/OpenUU-v0.12.3-iOS-unsigned.ipa"
+                class="dl-alt-link"
+                data-i18n="dl.ios_ipa"
+              >
+                下载未签名安装包 (.ipa) ›
+              </a>
+            </div>
           </div>
 
           <!-- HarmonyOS NEXT (PC / Tablet / Phone) -->
@@ -1639,7 +1654,7 @@
               <span class="faq-plus" aria-hidden="true">+</span>
             </summary>
             <div class="faq-body" data-i18n-html="faq.a6">
-              在 Mac、Windows、Linux、安卓或 iPhone / iPad 客户端的「设置 → 更新通道」中选择「稳定版（推荐）」或「测试版（Beta）」。测试版会更早收到新功能，版本号旁显示橙色 <strong>BETA</strong> 标记；切回稳定版后，下一个正式版发布时会照常提示升级。本页下载的都是稳定版。
+              在 Mac、Windows、Linux、安卓客户端，或从本站安装的 iPhone / iPad 版（.ipa）的「设置 → 更新通道」中选择「稳定版（推荐）」或「测试版（Beta）」。测试版会更早收到新功能，版本号旁显示橙色 <strong>BETA</strong> 标记；切回稳定版后，下一个正式版发布时会照常提示升级。本页下载的都是稳定版。App Store 版由 App Store 负责更新，不含此选项。
             </div>
           </details>
 
@@ -1696,7 +1711,7 @@
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>
             </svg>
-            <p data-i18n-html="notice.alert">OpenUU <strong>并未在苹果 App Store 上架过</strong>，谨防上当受骗。除下列官方渠道外，其他任何网站、应用、账号或群组均与本项目无关。</p>
+            <p data-i18n-html="notice.alert">OpenUU 在苹果 App Store 上<strong>唯一的官方应用</strong>是 <a href="https://apps.apple.com/us/app/openuu/id6847919012" target="_blank" rel="noopener noreferrer">OpenUU（ID 6847919012）</a>，开发者为 <strong>一字节</strong>，完全免费，没有任何付费功能或订阅。其他名称相似、开发者不同或收取费用的 App Store 应用均为仿冒。除下列官方渠道外，其他任何网站、应用、账号或群组均与本项目无关。</p>
           </div>
 
           <dl class="official-list">
@@ -1710,6 +1725,13 @@
               <dt data-i18n="notice.site_label">唯一官网</dt>
               <dd>
                 <a href="https://openuu.1kb.ren/" class="official-link">openuu.1kb.ren</a>
+              </dd>
+            </div>
+            <div class="official-row">
+              <dt data-i18n="notice.appstore_label">苹果 App Store</dt>
+              <dd>
+                <a href="https://apps.apple.com/us/app/openuu/id6847919012" target="_blank" rel="noopener noreferrer" class="official-link">apps.apple.com/us/app/openuu/id6847919012</a>
+                <span class="official-hint" data-i18n="notice.appstore_hint">开发者：一字节 · ID 6847919012 · 免费无内购</span>
               </dd>
             </div>
             <div class="official-row">
@@ -1862,8 +1884,8 @@
     </div>
   </div>
 
-  <script src="/i18n.js?v=20261217-1" defer></script>
-  <script src="/app.js?v=20261217-1" defer></script>
-  <script src="/sphere.js?v=20261217-1" defer></script>
+  <script src="/i18n.js?v=20261217-3" defer></script>
+  <script src="/app.js?v=20261217-3" defer></script>
+  <script src="/sphere.js?v=20261217-3" defer></script>
 </body>
 </html>

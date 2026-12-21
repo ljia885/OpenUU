@@ -4400,7 +4400,7 @@ html[data-lang="ru"] .dock-chat-svg {
   flex-shrink: 0;
 }
 
-/* iOS card: never-on-App-Store warning */
+/* Download card note linking to the official-notice section */
 .dl-warn-note {
   display: flex;
   align-items: flex-start;
@@ -4429,6 +4429,22 @@ html[data-lang="ru"] .dock-chat-svg {
 
 .dl-warn-note strong {
   font-weight: 650;
+}
+
+/* iOS card: official App Store developer verification (calm, not alarming) */
+.dl-verify-note {
+  background: var(--accent-soft);
+  border-color: rgba(13, 148, 136, 0.24);
+  color: var(--accent-ink);
+}
+
+.dl-verify-note:hover {
+  background: rgba(20, 184, 166, 0.16);
+  border-color: rgba(13, 148, 136, 0.4);
+}
+
+.dl-verify-note svg {
+  color: var(--accent);
 }
 
 /* ============================================================================
@@ -4505,6 +4521,18 @@ html[data-lang="ru"] .dock-chat-svg {
 
 .official-alert strong {
   font-weight: 700;
+}
+
+.official-alert a {
+  color: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  text-decoration-color: rgba(217, 119, 6, 0.45);
+  text-underline-offset: 3px;
+}
+
+.official-alert a:hover {
+  text-decoration-color: currentColor;
 }
 
 .official-list {
